@@ -1,0 +1,20 @@
+# Rust build artifacts (Cargo.lock is intentionally tracked for binary crates)
+/target/
+/vendor/
+/ui/
+
+# macOS metadata
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+
+# App bundle build outputs
+*.app/
+
+# Editor / IDE files
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
