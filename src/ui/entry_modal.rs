@@ -7,8 +7,9 @@ use crate::model::{
 use crate::theme::Theme;
 use crate::ui::text_input::{TextInput, TextInputEvent};
 use gpui::{
-    AnyElement, Context, Entity, EventEmitter, FontWeight, MouseButton, SharedString, Subscription,
-    Window, div, prelude::*, px,
+    AnyElement, Context, Entity, EventEmitter, FontWeight, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ScrollDelta, ScrollHandle, ScrollWheelEvent, SharedString,
+    Subscription, Window, div, point, prelude::*, px,
 };
 use std::collections::BTreeMap;
 
@@ -24,6 +25,28 @@ pub enum EntryModalEvent {
     Saved(Entry),
     Deleted(EntryId),
     Cancelled,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum ModalScrollbarDrag {
+    BodyV {
+        start_y: f32,
+        start_offset: f32,
+        max_offset: f32,
+        travel_px: f32,
+    },
+    RunsV {
+        start_y: f32,
+        start_offset: f32,
+        max_offset: f32,
+        travel_px: f32,
+    },
+    RunsH {
+        start_x: f32,
+        start_offset: f32,
+        max_offset: f32,
+        travel_px: f32,
+    },
 }
 
 struct HostRowInputs {
@@ -79,6 +102,10 @@ pub struct EntryModal {
     aws_broadcast_on_start: bool,
 
     // UI state
+    body_scroll: ScrollHandle,
+    runs_scroll_x: f32,
+    runs_scroll_y: f32,
+    scrollbar_drag: Option<ModalScrollbarDrag>,
     confirming_delete: bool,
     validation_error: Option<String>,
     _subscriptions: Vec<Subscription>,
@@ -265,6 +292,10 @@ impl EntryModal {
             aws_execution_mode,
             aws_default_layout,
             aws_broadcast_on_start,
+            body_scroll: ScrollHandle::new(),
+            runs_scroll_x: 0.0,
+            runs_scroll_y: 0.0,
+            scrollbar_drag: None,
             confirming_delete: false,
             validation_error: None,
             _subscriptions: subscriptions,
@@ -331,11 +362,8 @@ impl EntryModal {
                                 .update(cx, |i, cx| i.set_value(parsed.port.to_string(), cx));
                         }
                     } else {
-                        let cleaned: String =
-                            raw.chars().filter(|&c| c != '\n' && c != '\r').collect();
                         entity.update(cx, |i, cx| {
-                            let combined = format!("{}{}", i.value(), cleaned);
-                            i.set_value(combined, cx);
+                            i.insert_text(raw, cx);
                         });
                     }
                     this.validation_error = None;
@@ -725,6 +753,10 @@ impl EntryModal {
             div().into_any_element()
         };
 
+        let dragging_body_v = matches!(self.scrollbar_drag, Some(ModalScrollbarDrag::BodyV { .. }));
+        let dragging_runs_v = matches!(self.scrollbar_drag, Some(ModalScrollbarDrag::RunsV { .. }));
+        let dragging_runs_h = matches!(self.scrollbar_drag, Some(ModalScrollbarDrag::RunsH { .. }));
+
         div()
             .id("entry-modal-backdrop")
             .absolute()
@@ -738,6 +770,61 @@ impl EntryModal {
                 MouseButton::Left,
                 cx.listener(|_, _, _, cx| {
                     cx.emit(EntryModalEvent::Cancelled);
+                }),
+            )
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
+                let Some(drag) = this.scrollbar_drag else {
+                    return;
+                };
+                if !event.dragging() {
+                    this.scrollbar_drag = None;
+                    cx.notify();
+                    return;
+                }
+                match drag {
+                    ModalScrollbarDrag::BodyV {
+                        start_y,
+                        start_offset,
+                        max_offset,
+                        travel_px,
+                    } => {
+                        let dy = f32::from(event.position.y) - start_y;
+                        let ny = (start_offset + (dy / travel_px) * max_offset)
+                            .clamp(0.0, max_offset);
+                        this.body_scroll.set_offset(point(px(0.0), px(-ny)));
+                        window.refresh();
+                        cx.notify();
+                    }
+                    ModalScrollbarDrag::RunsV {
+                        start_y,
+                        start_offset,
+                        max_offset,
+                        travel_px,
+                    } => {
+                        let dy = f32::from(event.position.y) - start_y;
+                        this.runs_scroll_y = (start_offset + (dy / travel_px) * max_offset)
+                            .clamp(0.0, max_offset);
+                        cx.notify();
+                    }
+                    ModalScrollbarDrag::RunsH {
+                        start_x,
+                        start_offset,
+                        max_offset,
+                        travel_px,
+                    } => {
+                        let dx = f32::from(event.position.x) - start_x;
+                        this.runs_scroll_x = (start_offset + (dx / travel_px) * max_offset)
+                            .clamp(0.0, max_offset);
+                        cx.notify();
+                    }
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _event: &MouseUpEvent, _, cx| {
+                    if this.scrollbar_drag.take().is_some() {
+                        cx.notify();
+                    }
                 }),
             )
             .child(
@@ -797,146 +884,552 @@ impl EntryModal {
                                     .child("×"),
                             ),
                     )
-                    // Modal body (scrollable for longer multi-command AWS forms)
-                    .child(
+                    // Modal body with visible vertical scrollbar on overflow
+                    .child({
+                        let body_max_y = f32::from(self.body_scroll.max_offset().height);
+                        let body_vh = f32::from(self.body_scroll.bounds().size.height);
+                        let show_body_v = body_max_y > 0.5 && body_vh > 0.0;
+                        let body_cur_y = (-f32::from(self.body_scroll.offset().y))
+                            .clamp(0.0, body_max_y.max(0.0));
+
                         div()
-                            .id("modal-body-scroll")
+                            .relative()
                             .flex()
-                            .flex_col()
                             .flex_1()
-                            .overflow_y_scroll()
-                            .px(px(20.0))
-                            .py(px(16.0))
-                            .gap(px(12.0))
-                            // Type segmented switch
-                            .child(field_group(
-                                "Type",
-                                theme,
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(4.0))
-                                    .p(px(3.0))
-                                    .rounded(px(7.0))
-                                    .bg(theme.bg_surface)
-                                    .border_1()
-                                    .border_color(theme.border_subtle)
-                                    .child(
-                                        div()
-                                            .id("modal-type-command")
-                                            .px(px(12.0))
-                                            .py(px(5.0))
-                                            .rounded(px(5.0))
-                                            .text_xs()
-                                            .cursor_pointer()
-                                            .when(self.entry_type == EntryTypeTab::Command, |el| {
-                                                el.bg(theme.bg_surface_active)
-                                                    .text_color(theme.text_primary)
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                            })
-                                            .when(self.entry_type != EntryTypeTab::Command, |el| {
-                                                el.text_color(theme.text_secondary)
-                                            })
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(|this, _, _, cx| {
-                                                    this.entry_type = EntryTypeTab::Command;
-                                                    this.validation_error = None;
-                                                    cx.notify();
-                                                }),
-                                            )
-                                            .child(">_ Command"),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("modal-type-ssh")
-                                            .px(px(12.0))
-                                            .py(px(5.0))
-                                            .rounded(px(5.0))
-                                            .text_xs()
-                                            .cursor_pointer()
-                                            .when(self.entry_type == EntryTypeTab::Ssh, |el| {
-                                                el.bg(theme.bg_surface_active)
-                                                    .text_color(theme.text_primary)
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                            })
-                                            .when(self.entry_type != EntryTypeTab::Ssh, |el| {
-                                                el.text_color(theme.text_secondary)
-                                            })
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(|this, _, _, cx| {
-                                                    this.entry_type = EntryTypeTab::Ssh;
-                                                    this.validation_error = None;
-                                                    cx.notify();
-                                                }),
-                                            )
-                                            .child("▤ SSH"),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("modal-type-aws")
-                                            .px(px(12.0))
-                                            .py(px(5.0))
-                                            .rounded(px(5.0))
-                                            .text_xs()
-                                            .cursor_pointer()
-                                            .when(
-                                                self.entry_type == EntryTypeTab::AwsSession,
-                                                |el| {
-                                                    el.bg(theme.bg_surface_active)
-                                                        .text_color(theme.text_primary)
-                                                        .font_weight(FontWeight::SEMIBOLD)
-                                                },
-                                            )
-                                            .when(
-                                                self.entry_type != EntryTypeTab::AwsSession,
-                                                |el| el.text_color(theme.text_secondary),
-                                            )
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(|this, _, _, cx| {
-                                                    this.entry_type = EntryTypeTab::AwsSession;
-                                                    this.validation_error = None;
-                                                    cx.notify();
-                                                }),
-                                            )
-                                            .child("☁ AWS"),
-                                    )
-                                    .into_any_element(),
-                            ))
-                            // Name
-                            .child(field_group("Name", theme, name_el))
-                            // Type-specific fields
-                            .child(body_fields)
-                            // RUNS preview box
+                            .w_full()
+                            .min_w(px(0.0))
+                            .min_h(px(0.0))
+                            .overflow_hidden()
                             .child(
                                 div()
+                                    .id("modal-body-scroll")
+                                    .track_scroll(&self.body_scroll)
                                     .flex()
                                     .flex_col()
-                                    .gap(px(4.0))
-                                    .p(px(12.0))
-                                    .rounded(px(8.0))
-                                    .bg(theme.bg_terminal)
-                                    .border_1()
-                                    .border_color(theme.border_subtle)
-                                    .child(
-                                        div().text_xs().text_color(theme.text_muted).child("RUNS"),
-                                    )
-                                    .children(runs_lines.into_iter().map(|line| {
+                                    .flex_1()
+                                    .w_full()
+                                    .min_w(px(0.0))
+                                    .min_h(px(0.0))
+                                    .overflow_y_scroll()
+                                    .pl(px(20.0))
+                                    .pr(if show_body_v { px(26.0) } else { px(20.0) })
+                                    .py(px(16.0))
+                                    .gap(px(12.0))
+                                    // Type segmented switch
+                                    .child(field_group(
+                                        "Type",
+                                        theme,
                                         div()
-                                            .text_xs()
-                                            .font_family("Menlo")
-                                            .text_color(theme.text_primary)
-                                            .overflow_hidden()
-                                            .whitespace_nowrap()
-                                            .child(line)
-                                    })),
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.0))
+                                            .p(px(3.0))
+                                            .rounded(px(7.0))
+                                            .bg(theme.bg_surface)
+                                            .border_1()
+                                            .border_color(theme.border_subtle)
+                                            .child(
+                                                div()
+                                                    .id("modal-type-command")
+                                                    .px(px(12.0))
+                                                    .py(px(5.0))
+                                                    .rounded(px(5.0))
+                                                    .text_xs()
+                                                    .cursor_pointer()
+                                                    .when(
+                                                        self.entry_type == EntryTypeTab::Command,
+                                                        |el| {
+                                                            el.bg(theme.bg_surface_active)
+                                                                .text_color(theme.text_primary)
+                                                                .font_weight(FontWeight::SEMIBOLD)
+                                                        },
+                                                    )
+                                                    .when(
+                                                        self.entry_type != EntryTypeTab::Command,
+                                                        |el| el.text_color(theme.text_secondary),
+                                                    )
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(|this, _, _, cx| {
+                                                            this.entry_type = EntryTypeTab::Command;
+                                                            this.validation_error = None;
+                                                            cx.notify();
+                                                        }),
+                                                    )
+                                                    .child(">_ Command"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("modal-type-ssh")
+                                                    .px(px(12.0))
+                                                    .py(px(5.0))
+                                                    .rounded(px(5.0))
+                                                    .text_xs()
+                                                    .cursor_pointer()
+                                                    .when(
+                                                        self.entry_type == EntryTypeTab::Ssh,
+                                                        |el| {
+                                                            el.bg(theme.bg_surface_active)
+                                                                .text_color(theme.text_primary)
+                                                                .font_weight(FontWeight::SEMIBOLD)
+                                                        },
+                                                    )
+                                                    .when(
+                                                        self.entry_type != EntryTypeTab::Ssh,
+                                                        |el| el.text_color(theme.text_secondary),
+                                                    )
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(|this, _, _, cx| {
+                                                            this.entry_type = EntryTypeTab::Ssh;
+                                                            this.validation_error = None;
+                                                            cx.notify();
+                                                        }),
+                                                    )
+                                                    .child("▤ SSH"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("modal-type-aws")
+                                                    .px(px(12.0))
+                                                    .py(px(5.0))
+                                                    .rounded(px(5.0))
+                                                    .text_xs()
+                                                    .cursor_pointer()
+                                                    .when(
+                                                        self.entry_type == EntryTypeTab::AwsSession,
+                                                        |el| {
+                                                            el.bg(theme.bg_surface_active)
+                                                                .text_color(theme.text_primary)
+                                                                .font_weight(FontWeight::SEMIBOLD)
+                                                        },
+                                                    )
+                                                    .when(
+                                                        self.entry_type != EntryTypeTab::AwsSession,
+                                                        |el| el.text_color(theme.text_secondary),
+                                                    )
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(|this, _, _, cx| {
+                                                            this.entry_type =
+                                                                EntryTypeTab::AwsSession;
+                                                            this.validation_error = None;
+                                                            cx.notify();
+                                                        }),
+                                                    )
+                                                    .child("☁ AWS"),
+                                            )
+                                            .into_any_element(),
+                                    ))
+                                    // Name
+                                    .child(field_group("Name", theme, name_el))
+                                    // Type-specific fields
+                                    .child(body_fields)
+                                    // RUNS preview box with deterministic horizontal & vertical scrollbars
+                                    .child({
+                                        let longest_chars = runs_lines
+                                            .iter()
+                                            .map(|l| l.chars().count())
+                                            .max()
+                                            .unwrap_or(0);
+                                        let line_count = runs_lines.len().max(1);
+                                        let content_w = (longest_chars as f32) * 7.6 + 8.0;
+                                        let content_h = (line_count as f32) * 20.0;
+                                        let vw = if show_body_v { 482.0 } else { 492.0 };
+                                        let vh = 104.0f32;
+                                        let max_x = (content_w - vw).max(0.0);
+                                        let max_y = (content_h - vh).max(0.0);
+                                        let show_h = max_x > 1.0;
+                                        let show_v = max_y > 1.0;
+                                        self.runs_scroll_x = self.runs_scroll_x.clamp(0.0, max_x);
+                                        self.runs_scroll_y = self.runs_scroll_y.clamp(0.0, max_y);
+                                        let cur_x = self.runs_scroll_x;
+                                        let cur_y = self.runs_scroll_y;
+
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .w_full()
+                                            .min_w(px(0.0))
+                                            .gap(px(6.0))
+                                            .p(px(12.0))
+                                            .rounded(px(8.0))
+                                            .bg(theme.bg_terminal)
+                                            .border_1()
+                                            .border_color(theme.border_subtle)
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(theme.text_muted)
+                                                    .child("RUNS"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("modal-runs-viewport")
+                                                    .relative()
+                                                    .w_full()
+                                                    .min_w(px(0.0))
+                                                    .max_h(px(if show_h { 116.0 } else { 104.0 }))
+                                                    .overflow_hidden()
+                                                    .pr(if show_v { px(12.0) } else { px(0.0) })
+                                                    .pb(if show_h { px(14.0) } else { px(0.0) })
+                                                    .on_scroll_wheel(cx.listener(
+                                                        move |this,
+                                                              event: &ScrollWheelEvent,
+                                                              _,
+                                                              cx| {
+                                                            let (dx, dy) = match event.delta {
+                                                                ScrollDelta::Lines(pt) => (
+                                                                    -pt.x * 24.0,
+                                                                    -pt.y * 20.0,
+                                                                ),
+                                                                ScrollDelta::Pixels(pt) => (
+                                                                    -f32::from(pt.x),
+                                                                    -f32::from(pt.y),
+                                                                ),
+                                                            };
+                                                            let eff_dx = if dx.abs() < 0.01
+                                                                && (event.modifiers.shift
+                                                                    || !show_v)
+                                                            {
+                                                                dy
+                                                            } else {
+                                                                dx
+                                                            };
+                                                            let nx = (this.runs_scroll_x + eff_dx)
+                                                                .clamp(0.0, max_x);
+                                                            let ny = if show_v {
+                                                                (this.runs_scroll_y + dy)
+                                                                    .clamp(0.0, max_y)
+                                                            } else {
+                                                                0.0
+                                                            };
+                                                            if (nx - this.runs_scroll_x).abs()
+                                                                > 0.1
+                                                                || (ny - this.runs_scroll_y).abs()
+                                                                    > 0.1
+                                                            {
+                                                                this.runs_scroll_x = nx;
+                                                                this.runs_scroll_y = ny;
+                                                                cx.stop_propagation();
+                                                                cx.notify();
+                                                            }
+                                                        },
+                                                    ))
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .flex_col()
+                                                            .gap(px(4.0))
+                                                            .ml(px(-cur_x))
+                                                            .mt(px(-cur_y))
+                                                            .children(
+                                                                runs_lines.into_iter().map(
+                                                                    |line| {
+                                                                        div()
+                                                                            .flex_shrink_0()
+                                                                            .text_xs()
+                                                                            .line_height(px(16.0))
+                                                                            .font_family("Menlo")
+                                                                            .text_color(
+                                                                                theme.text_primary,
+                                                                            )
+                                                                            .whitespace_nowrap()
+                                                                            .child(line)
+                                                                    },
+                                                                ),
+                                                            ),
+                                                    )
+                                                    .when(show_v, |el| {
+                                                        let total_h = (vh + max_y).max(1.0);
+                                                        let thumb_f =
+                                                            (vh / total_h).clamp(0.18, 1.0);
+                                                        let rem_f = (1.0 - thumb_f).max(0.0);
+                                                        let top_f = (cur_y / max_y) * rem_f;
+                                                        let bot_f = (rem_f - top_f).max(0.0);
+                                                        let page_y = (vh * 0.8).max(24.0);
+                                                        let travel_px = (vh * rem_f).max(1.0);
+                                                        el.child(
+                                                            div()
+                                                                .id("modal-runs-sb-v")
+                                                                .absolute()
+                                                                .top(px(0.0))
+                                                                .bottom(if show_h {
+                                                                    px(12.0)
+                                                                } else {
+                                                                    px(0.0)
+                                                                })
+                                                                .right(px(0.0))
+                                                                .w(px(7.0))
+                                                                .flex()
+                                                                .flex_col()
+                                                                .items_center()
+                                                                .rounded(px(999.0))
+                                                                .bg(theme.bg_pane_header)
+                                                                .child(
+                                                                    div()
+                                                                        .id("modal-runs-sb-v-up")
+                                                                        .w_full()
+                                                                        .h(gpui::relative(top_f))
+                                                                        .cursor_pointer()
+                                                                        .on_mouse_down(
+                                                                            MouseButton::Left,
+                                                                            cx.listener(
+                                                                                move |this, _, _, cx| {
+                                                                                    this.runs_scroll_y =
+                                                                                        (this.runs_scroll_y
+                                                                                            - page_y)
+                                                                                            .max(0.0);
+                                                                                    cx.notify();
+                                                                                },
+                                                                            ),
+                                                                        ),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .id("modal-runs-sb-v-thumb")
+                                                                        .w(px(5.0))
+                                                                        .h(gpui::relative(thumb_f))
+                                                                        .rounded(px(999.0))
+                                                                        .cursor_pointer()
+                                                                        .bg(if dragging_runs_v {
+                                                                            theme.text_primary
+                                                                        } else {
+                                                                            theme.text_muted
+                                                                        })
+                                                                        .hover(|s| {
+                                                                            s.bg(theme.text_primary)
+                                                                        })
+                                                                        .on_mouse_down(
+                                                                            MouseButton::Left,
+                                                                            cx.listener(
+                                                                                move |this, event: &MouseDownEvent, _, cx| {
+                                                                                    cx.stop_propagation();
+                                                                                    this.scrollbar_drag = Some(ModalScrollbarDrag::RunsV {
+                                                                                        start_y: f32::from(event.position.y),
+                                                                                        start_offset: cur_y,
+                                                                                        max_offset: max_y,
+                                                                                        travel_px,
+                                                                                    });
+                                                                                    cx.notify();
+                                                                                },
+                                                                            ),
+                                                                        ),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .id("modal-runs-sb-v-dn")
+                                                                        .w_full()
+                                                                        .h(gpui::relative(bot_f))
+                                                                        .cursor_pointer()
+                                                                        .on_mouse_down(
+                                                                            MouseButton::Left,
+                                                                            cx.listener(
+                                                                                move |this, _, _, cx| {
+                                                                                    this.runs_scroll_y =
+                                                                                        (this.runs_scroll_y
+                                                                                            + page_y)
+                                                                                            .min(max_y);
+                                                                                    cx.notify();
+                                                                                },
+                                                                            ),
+                                                                        ),
+                                                                ),
+                                                        )
+                                                    })
+                                                    .when(show_h, |el| {
+                                                        let total_w = (vw + max_x).max(1.0);
+                                                        let thumb_f =
+                                                            (vw / total_w).clamp(0.14, 1.0);
+                                                        let rem_f = (1.0 - thumb_f).max(0.0);
+                                                        let left_f = (cur_x / max_x) * rem_f;
+                                                        let right_f = (rem_f - left_f).max(0.0);
+                                                        let page_x = (vw * 0.65).max(60.0);
+                                                        let track_w = if show_v { vw - 12.0 } else { vw };
+                                                        let travel_px = (track_w * rem_f).max(1.0);
+                                                        el.child(
+                                                            div()
+                                                                .id("modal-runs-sb-h")
+                                                                .absolute()
+                                                                .left(px(0.0))
+                                                                .right(if show_v {
+                                                                    px(12.0)
+                                                                } else {
+                                                                    px(0.0)
+                                                                })
+                                                                .bottom(px(0.0))
+                                                                .h(px(8.0))
+                                                                .flex()
+                                                                .items_center()
+                                                                .rounded(px(999.0))
+                                                                .bg(theme.bg_pane_header)
+                                                                .child(
+                                                                    div()
+                                                                        .id("modal-runs-sb-h-left")
+                                                                        .h_full()
+                                                                        .w(gpui::relative(left_f))
+                                                                        .cursor_pointer()
+                                                                        .on_mouse_down(
+                                                                            MouseButton::Left,
+                                                                            cx.listener(
+                                                                                move |this, _, _, cx| {
+                                                                                    this.runs_scroll_x =
+                                                                                        (this.runs_scroll_x
+                                                                                            - page_x)
+                                                                                            .max(0.0);
+                                                                                    cx.notify();
+                                                                                },
+                                                                            ),
+                                                                        ),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .id("modal-runs-sb-h-thumb")
+                                                                        .h(px(5.0))
+                                                                        .w(gpui::relative(thumb_f))
+                                                                        .rounded(px(999.0))
+                                                                        .cursor_pointer()
+                                                                        .bg(if dragging_runs_h {
+                                                                            theme.text_primary
+                                                                        } else {
+                                                                            theme.text_muted
+                                                                        })
+                                                                        .hover(|s| {
+                                                                            s.bg(theme.text_primary)
+                                                                        })
+                                                                        .on_mouse_down(
+                                                                            MouseButton::Left,
+                                                                            cx.listener(
+                                                                                move |this, event: &MouseDownEvent, _, cx| {
+                                                                                    cx.stop_propagation();
+                                                                                    this.scrollbar_drag = Some(ModalScrollbarDrag::RunsH {
+                                                                                        start_x: f32::from(event.position.x),
+                                                                                        start_offset: cur_x,
+                                                                                        max_offset: max_x,
+                                                                                        travel_px,
+                                                                                    });
+                                                                                    cx.notify();
+                                                                                },
+                                                                            ),
+                                                                        ),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .id("modal-runs-sb-h-right")
+                                                                        .h_full()
+                                                                        .w(gpui::relative(right_f))
+                                                                        .cursor_pointer()
+                                                                        .on_mouse_down(
+                                                                            MouseButton::Left,
+                                                                            cx.listener(
+                                                                                move |this, _, _, cx| {
+                                                                                    this.runs_scroll_x =
+                                                                                        (this.runs_scroll_x
+                                                                                            + page_x)
+                                                                                            .min(max_x);
+                                                                                    cx.notify();
+                                                                                },
+                                                                            ),
+                                                                        ),
+                                                                ),
+                                                        )
+                                                    }),
+                                            )
+                                    })
+                                    .when_some(self.validation_error.clone(), |el, err| {
+                                        el.child(
+                                            div().text_xs().text_color(theme.danger_red).child(err),
+                                        )
+                                    }),
                             )
-                            .when_some(self.validation_error.clone(), |el, err| {
-                                el.child(div().text_xs().text_color(theme.danger_red).child(err))
-                            }),
-                    )
+                            .when(show_body_v, |el| {
+                                let total_h = (body_vh + body_max_y).max(1.0);
+                                let thumb_f = (body_vh / total_h).clamp(0.12, 1.0);
+                                let rem_f = (1.0 - thumb_f).max(0.0);
+                                let top_f = (body_cur_y / body_max_y) * rem_f;
+                                let bot_f = (rem_f - top_f).max(0.0);
+                                let page_y = (body_vh * 0.8).max(60.0);
+                                let track_h = (body_vh - 12.0).max(1.0);
+                                let travel_px = (track_h * rem_f).max(1.0);
+                                let sh_up = self.body_scroll.clone();
+                                let sh_dn = self.body_scroll.clone();
+
+                                el.child(
+                                    div()
+                                        .id("modal-body-sb-v")
+                                        .absolute()
+                                        .top(px(6.0))
+                                        .bottom(px(6.0))
+                                        .right(px(5.0))
+                                        .w(px(7.0))
+                                        .flex()
+                                        .flex_col()
+                                        .items_center()
+                                        .rounded(px(999.0))
+                                        .bg(theme.bg_pane_header)
+                                        .child(
+                                            div()
+                                                .id("modal-body-sb-v-up")
+                                                .w_full()
+                                                .h(gpui::relative(top_f))
+                                                .cursor_pointer()
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    move |_, window, _| {
+                                                        let ny = (body_cur_y - page_y).max(0.0);
+                                                        sh_up.set_offset(point(px(0.0), px(-ny)));
+                                                        window.refresh();
+                                                    },
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("modal-body-sb-v-thumb")
+                                                .w(px(5.0))
+                                                .h(gpui::relative(thumb_f))
+                                                .rounded(px(999.0))
+                                                .cursor_pointer()
+                                                .bg(if dragging_body_v {
+                                                    theme.text_primary
+                                                } else {
+                                                    theme.text_muted
+                                                })
+                                                .hover(|s| s.bg(theme.text_primary))
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(
+                                                        move |this, event: &MouseDownEvent, _, cx| {
+                                                            cx.stop_propagation();
+                                                            this.scrollbar_drag = Some(ModalScrollbarDrag::BodyV {
+                                                                start_y: f32::from(event.position.y),
+                                                                start_offset: body_cur_y,
+                                                                max_offset: body_max_y,
+                                                                travel_px,
+                                                            });
+                                                            cx.notify();
+                                                        },
+                                                    ),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("modal-body-sb-v-dn")
+                                                .w_full()
+                                                .h(gpui::relative(bot_f))
+                                                .cursor_pointer()
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    move |_, window, _| {
+                                                        let ny =
+                                                            (body_cur_y + page_y).min(body_max_y);
+                                                        sh_dn.set_offset(point(px(0.0), px(-ny)));
+                                                        window.refresh();
+                                                    },
+                                                ),
+                                        ),
+                                )
+                            })
+                    })
                     // Modal footer
                     .child(
                         div()
@@ -1614,6 +2107,8 @@ fn field_group(label: &'static str, theme: Theme, child: AnyElement) -> AnyEleme
     div()
         .flex()
         .flex_col()
+        .w_full()
+        .min_w(px(0.0))
         .gap(px(5.0))
         .child(
             div()

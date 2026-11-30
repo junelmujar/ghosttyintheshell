@@ -7,14 +7,17 @@ use crate::terminal::worker::{WorkerSignal, WorkerSignalReceiver};
 use crate::theme::Theme;
 use crate::ui::entry_modal::{EntryModal, EntryModalEvent};
 use crate::ui::header::{EntryRuntimeStatus, HeaderCallbacks, HeaderProps, render_header};
-use crate::ui::multi_host::{MultiHostCallbacks, MultiHostProps, render_session_panes};
+use crate::ui::multi_host::{
+    MultiHostCallbacks, MultiHostProps, grid_columns, render_session_panes,
+};
 use crate::ui::sidebar::{SidebarCallbacks, SidebarProps, render_sidebar};
 use crate::ui::stopped_card::render_stopped_card;
 use crate::ui::terminal_view::encode_key_event;
 use crate::ui::text_input::{TextInput, TextInputEvent};
 use gpui::{
-    AnyElement, Context, Entity, FocusHandle, Focusable, KeyDownEvent, MouseButton, Pixels, Point,
-    Subscription, Task, Window, div, prelude::*, px,
+    AnyElement, Context, Entity, FocusHandle, Focusable, FontWeight, KeyDownEvent, MouseButton,
+    MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollHandle, Subscription, Task, Window, div,
+    point, prelude::*, px,
 };
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -29,6 +32,25 @@ struct ContextMenuState {
     position: Point<Pixels>,
 }
 
+#[derive(Debug, Clone)]
+enum AppScrollbarDrag {
+    Sidebar {
+        start_y: f32,
+        start_offset: f32,
+        max_offset: f32,
+        travel_px: f32,
+    },
+    Terminal {
+        entry_id: EntryId,
+        pane_id: PaneId,
+        start_y: f32,
+        start_offset: f32,
+        last_sent_offset: i64,
+        max_offset: f32,
+        travel_px: f32,
+    },
+}
+
 /// Top-level Shellbay GPUI application shell.
 pub struct ShellbayApp {
     focus_handle: FocusHandle,
@@ -41,9 +63,13 @@ pub struct ShellbayApp {
     sessions: SessionManager,
     focused_pane_ids: HashMap<EntryId, PaneId>,
     maximized_pane_ids: HashMap<EntryId, PaneId>,
+    last_pane_sizes: HashMap<PaneId, (u16, u16)>,
     active_layouts: HashMap<EntryId, MultiHostLayout>,
     active_broadcast: HashMap<EntryId, bool>,
+    sidebar_scroll: ScrollHandle,
+    scrollbar_drag: Option<AppScrollbarDrag>,
     modal: Option<(Entity<EntryModal>, Subscription)>,
+    confirming_quit: bool,
     context_menu: Option<ContextMenuState>,
     drawer_open: bool,
     uptime_task: Option<Task<()>>,
@@ -85,9 +111,13 @@ impl ShellbayApp {
             sessions: SessionManager::default(),
             focused_pane_ids: HashMap::new(),
             maximized_pane_ids: HashMap::new(),
+            last_pane_sizes: HashMap::new(),
             active_layouts: HashMap::new(),
             active_broadcast: HashMap::new(),
+            sidebar_scroll: ScrollHandle::new(),
+            scrollbar_drag: None,
             modal: None,
+            confirming_quit: false,
             context_menu: None,
             drawer_open: false,
             uptime_task: None,
@@ -347,6 +377,7 @@ impl ShellbayApp {
 
     fn close_pane(&mut self, entry_id: &str, pane_id: PaneId, cx: &mut Context<Self>) {
         self.sessions.close_pane(entry_id, pane_id);
+        self.last_pane_sizes.remove(&pane_id);
 
         if self.maximized_pane_ids.get(entry_id).copied() == Some(pane_id) {
             self.maximized_pane_ids.remove(entry_id);
@@ -495,8 +526,94 @@ impl ShellbayApp {
         self.sessions.stop_all();
         self.focused_pane_ids.clear();
         self.maximized_pane_ids.clear();
+        self.last_pane_sizes.clear();
         self.ensure_uptime_ticker(cx);
         cx.notify();
+    }
+
+    /// Returns `true` if the app can quit immediately (no running sessions).
+    /// When sessions are still running, opens the in-app quit confirmation dialog and returns `false`.
+    pub fn request_quit_or_confirm(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.sessions.has_active_sessions() {
+            return true;
+        }
+        self.context_menu = None;
+        self.confirming_quit = true;
+        cx.notify();
+        false
+    }
+
+    fn confirm_quit(&mut self, cx: &mut Context<Self>) {
+        self.confirming_quit = false;
+        self.shutdown_all_sessions_sync();
+        cx.quit();
+    }
+
+    /// Synchronously stops and reaps every running session and its PTY process group.
+    /// Called on window close and app quit so zero stray SSH/AWS/command processes remain.
+    pub fn shutdown_all_sessions_sync(&mut self) {
+        self.uptime_task = None;
+        self.context_menu = None;
+        self.confirming_quit = false;
+        self.sessions.stop_all_sync();
+        self.focused_pane_ids.clear();
+        self.maximized_pane_ids.clear();
+        self.last_pane_sizes.clear();
+    }
+
+    /// Resizes each live pane's PTY (`TIOCSWINSZ`) and `libghostty-vt` grid to fit its actual
+    /// rendered viewport so the bottom shell prompt is never clipped off-screen.
+    fn sync_active_pane_sizes(
+        &mut self,
+        entry_id: &str,
+        viewport: gpui::Size<Pixels>,
+        show_inline_sidebar: bool,
+        narrow: bool,
+        layout: MultiHostLayout,
+        broadcast_enabled: bool,
+    ) {
+        let is_maximized = self.maximized_pane_ids.contains_key(entry_id);
+        let Some(session) = self.sessions.get(entry_id) else {
+            return;
+        };
+        let pane_count = session.panes.len();
+        if pane_count == 0 {
+            return;
+        }
+        let vw = f32::from(viewport.width);
+        let vh = f32::from(viewport.height);
+
+        let updates: Vec<(PaneId, u16, u16)> = session
+            .panes
+            .iter()
+            .filter_map(|pane| {
+                let has_footer = matches!(
+                    pane.status,
+                    EntryRuntimeStatus::Connecting | EntryRuntimeStatus::Disconnected
+                );
+                let (cols, rows) = compute_pane_grid_size(
+                    vw,
+                    vh,
+                    show_inline_sidebar,
+                    narrow,
+                    pane_count,
+                    layout,
+                    is_maximized,
+                    broadcast_enabled,
+                    has_footer,
+                );
+                if self.last_pane_sizes.get(&pane.id) != Some(&(cols, rows)) {
+                    pane.resize(cols, rows);
+                    Some((pane.id, cols, rows))
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        for (pid, cols, rows) in updates {
+            self.last_pane_sizes.insert(pid, (cols, rows));
+        }
     }
 
     fn toggle_theme(&mut self, window: &Window, cx: &mut Context<Self>) {
@@ -545,6 +662,16 @@ impl ShellbayApp {
 
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let ks = &event.keystroke;
+        if self.confirming_quit {
+            if ks.key == "escape" {
+                self.confirming_quit = false;
+                cx.notify();
+            } else if ks.key == "enter" {
+                self.confirm_quit(cx);
+            }
+            return;
+        }
+
         if ks.key == "escape" {
             if self.modal.is_some() {
                 self.modal = None;
@@ -577,8 +704,10 @@ impl ShellbayApp {
         if ks.modifiers.platform {
             match ks.key.as_str() {
                 "q" => {
-                    self.sessions.stop_all_sync();
-                    cx.quit();
+                    if self.request_quit_or_confirm(cx) {
+                        self.shutdown_all_sessions_sync();
+                        cx.quit();
+                    }
                     return;
                 }
                 "[" => {
@@ -660,6 +789,65 @@ impl ShellbayApp {
             {
                 session.dispatch_input(pane_id, &bytes, broadcast);
             }
+        }
+    }
+
+    fn on_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(drag) = self.scrollbar_drag.as_mut() else {
+            return;
+        };
+        if !event.dragging() {
+            self.scrollbar_drag = None;
+            cx.notify();
+            return;
+        }
+        match drag {
+            AppScrollbarDrag::Sidebar {
+                start_y,
+                start_offset,
+                max_offset,
+                travel_px,
+            } => {
+                let dy = f32::from(event.position.y) - *start_y;
+                let ny = (*start_offset + (dy / *travel_px) * *max_offset).clamp(0.0, *max_offset);
+                self.sidebar_scroll.set_offset(point(px(0.0), px(-ny)));
+                window.refresh();
+                cx.notify();
+            }
+            AppScrollbarDrag::Terminal {
+                entry_id,
+                pane_id,
+                start_y,
+                start_offset,
+                last_sent_offset,
+                max_offset,
+                travel_px,
+            } => {
+                let dy = f32::from(event.position.y) - *start_y;
+                let target = (*start_offset + (dy / *travel_px) * *max_offset)
+                    .clamp(0.0, *max_offset)
+                    .round() as i64;
+                let delta = (target - *last_sent_offset) as isize;
+                if delta != 0 {
+                    *last_sent_offset = target;
+                    if let Some(session) = self.sessions.get(entry_id)
+                        && let Some(pane) = session.pane_by_id(*pane_id)
+                    {
+                        pane.scroll_delta(delta);
+                    }
+                }
+            }
+        }
+    }
+
+    fn on_mouse_up(&mut self, _event: &MouseUpEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.scrollbar_drag.take().is_some() {
+            cx.notify();
         }
     }
 
@@ -758,6 +946,142 @@ impl ShellbayApp {
         )
     }
 
+    fn render_quit_confirm_modal(
+        &self,
+        running_count: usize,
+        theme: Theme,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if !self.confirming_quit {
+            return None;
+        }
+
+        let session_label = if running_count == 1 {
+            "1 session is still running".to_string()
+        } else {
+            format!("{running_count} sessions are still running")
+        };
+
+        Some(
+            div()
+                .id("quit-confirm-backdrop")
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(theme.bg_modal_backdrop)
+                .p(px(20.0))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.confirming_quit = false;
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    div()
+                        .id("quit-confirm-card")
+                        .flex()
+                        .flex_col()
+                        .w(px(440.0))
+                        .rounded(px(12.0))
+                        .bg(theme.bg_modal)
+                        .border_1()
+                        .border_color(theme.border_strong)
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .flex_shrink_0()
+                                .gap(px(8.0))
+                                .px(px(20.0))
+                                .py(px(18.0))
+                                .child(
+                                    div()
+                                        .text_base()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.text_primary)
+                                        .child("Quit Shellbay?"),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .line_height(px(18.0))
+                                        .text_color(theme.text_secondary)
+                                        .child(format!(
+                                            "{session_label}. Quitting will close all active connections and stop every running process."
+                                        )),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_shrink_0()
+                                .items_center()
+                                .justify_end()
+                                .gap(px(8.0))
+                                .px(px(20.0))
+                                .py(px(14.0))
+                                .border_t_1()
+                                .border_color(theme.border_subtle)
+                                .child(
+                                    div()
+                                        .id("quit-confirm-cancel-btn")
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .h(px(30.0))
+                                        .px(px(14.0))
+                                        .rounded(px(6.0))
+                                        .bg(theme.bg_surface)
+                                        .border_1()
+                                        .border_color(theme.border_subtle)
+                                        .text_xs()
+                                        .text_color(theme.text_primary)
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(theme.bg_surface_hover))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.confirming_quit = false;
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child("Cancel"),
+                                )
+                                .child(
+                                    div()
+                                        .id("quit-confirm-quit-btn")
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .h(px(30.0))
+                                        .px(px(14.0))
+                                        .rounded(px(6.0))
+                                        .bg(theme.danger_red)
+                                        .text_color(gpui::rgb(0xFFFFFF))
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .cursor_pointer()
+                                        .hover(|s| s.opacity(0.9))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.confirm_quit(cx);
+                                            }),
+                                        )
+                                        .child("Quit & stop all"),
+                                ),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
     fn render_active_terminal_area(
         &self,
         entry_id: &str,
@@ -775,6 +1099,7 @@ impl ShellbayApp {
         let eid1 = entry_id.to_string();
         let eid2 = entry_id.to_string();
         let eid3 = entry_id.to_string();
+        let eid3b = entry_id.to_string();
         let eid4 = entry_id.to_string();
         let eid5 = entry_id.to_string();
         let eid6 = entry_id.to_string();
@@ -783,10 +1108,20 @@ impl ShellbayApp {
         let e1 = app_entity.clone();
         let e2 = app_entity.clone();
         let e3 = app_entity.clone();
+        let e3b = app_entity.clone();
         let e4 = app_entity.clone();
         let e5 = app_entity.clone();
         let e6 = app_entity.clone();
         let e7 = app_entity;
+
+        let dragging_scrollbar_pane_id = match &self.scrollbar_drag {
+            Some(AppScrollbarDrag::Terminal {
+                entry_id: drag_eid,
+                pane_id,
+                ..
+            }) if drag_eid == entry_id => Some(*pane_id),
+            _ => None,
+        };
 
         render_session_panes(
             MultiHostProps {
@@ -796,6 +1131,7 @@ impl ShellbayApp {
                 broadcast_enabled,
                 focused_pane_id: self.focused_pane_ids.get(entry_id).copied(),
                 maximized_pane_id: self.maximized_pane_ids.get(entry_id).copied(),
+                dragging_scrollbar_pane_id,
                 narrow,
             },
             theme,
@@ -824,6 +1160,22 @@ impl ShellbayApp {
                         }
                     });
                 }),
+                on_thumb_drag_start: Rc::new(
+                    move |pid, start_y, start_offset, max_offset, travel_px, _, cx| {
+                        e3b.update(cx, |this, cx| {
+                            this.scrollbar_drag = Some(AppScrollbarDrag::Terminal {
+                                entry_id: eid3b.clone(),
+                                pane_id: pid,
+                                start_y,
+                                start_offset,
+                                last_sent_offset: start_offset.round() as i64,
+                                max_offset,
+                                travel_px,
+                            });
+                            cx.notify();
+                        });
+                    },
+                ),
                 on_close_pane: Rc::new(move |pid, _, cx| {
                     e4.update(cx, |this, cx| {
                         this.close_pane(&eid4, pid, cx);
@@ -892,6 +1244,8 @@ impl Render for ShellbayApp {
 
         let app_entity = cx.entity().clone();
 
+        let is_dragging_sidebar =
+            matches!(self.scrollbar_drag, Some(AppScrollbarDrag::Sidebar { .. }));
         let make_sidebar = |is_drawer: bool, cx: &mut Context<Self>| {
             let e1 = app_entity.clone();
             let e2 = app_entity.clone();
@@ -899,6 +1253,7 @@ impl Render for ShellbayApp {
             let e4 = app_entity.clone();
             let e5 = app_entity.clone();
             let e6 = app_entity.clone();
+            let e7 = app_entity.clone();
 
             let props = SidebarProps {
                 entries: &self.config.entries,
@@ -909,11 +1264,13 @@ impl Render for ShellbayApp {
                 connected_counts: &connected_counts,
                 running_count,
                 is_drawer,
+                is_dragging_scrollbar: is_dragging_sidebar,
             };
 
             render_sidebar(
                 props,
                 &self.filter_input,
+                &self.sidebar_scroll,
                 theme,
                 window,
                 cx,
@@ -955,6 +1312,19 @@ impl Render for ShellbayApp {
                             this.open_new_modal(cx);
                         });
                     }),
+                    on_thumb_drag_start: Rc::new(
+                        move |start_y, start_offset, max_offset, travel_px, _, cx| {
+                            e7.update(cx, |this, cx| {
+                                this.scrollbar_drag = Some(AppScrollbarDrag::Sidebar {
+                                    start_y,
+                                    start_offset,
+                                    max_offset,
+                                    travel_px,
+                                });
+                                cx.notify();
+                            });
+                        },
+                    ),
                 },
             )
         };
@@ -1075,14 +1445,24 @@ impl Render for ShellbayApp {
                     start_entity.update(cx, |this, cx| this.start_entry(&entry_id, cx));
                 })
             }
-            Some(entry) => self.render_active_terminal_area(
-                &entry.id,
-                selected_layout,
-                selected_broadcast,
-                narrow,
-                theme,
-                cx,
-            ),
+            Some(entry) => {
+                self.sync_active_pane_sizes(
+                    &entry.id,
+                    window.viewport_size(),
+                    show_inline_sidebar,
+                    narrow,
+                    selected_layout,
+                    selected_broadcast,
+                );
+                self.render_active_terminal_area(
+                    &entry.id,
+                    selected_layout,
+                    selected_broadcast,
+                    narrow,
+                    theme,
+                    cx,
+                )
+            }
             None => div()
                 .flex()
                 .flex_1()
@@ -1099,6 +1479,7 @@ impl Render for ShellbayApp {
             .modal
             .as_ref()
             .map(|(modal, _)| modal.update(cx, |m, cx| m.render_with_theme(theme, window, cx)));
+        let quit_modal_el = self.render_quit_confirm_modal(running_count, theme, cx);
         let context_menu_el = self.render_context_menu(theme, cx);
 
         div()
@@ -1109,6 +1490,8 @@ impl Render for ShellbayApp {
             .text_color(theme.text_primary)
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_key_down))
+            .on_mouse_move(cx.listener(Self::on_mouse_move))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .children(inline_sidebar)
             .child(
                 div()
@@ -1146,5 +1529,94 @@ impl Render for ShellbayApp {
             })
             .children(context_menu_el)
             .children(modal_el)
+            .children(quit_modal_el)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_pane_grid_size(
+    viewport_w: f32,
+    viewport_h: f32,
+    show_inline_sidebar: bool,
+    narrow: bool,
+    pane_count: usize,
+    layout: MultiHostLayout,
+    is_maximized: bool,
+    broadcast_enabled: bool,
+    has_footer_bar: bool,
+) -> (u16, u16) {
+    let sidebar_w = if show_inline_sidebar { 244.0 } else { 0.0 };
+    let header_h = if narrow { 92.0 } else { 52.0 };
+    let banner_h = if broadcast_enabled && pane_count > 1 {
+        32.0
+    } else {
+        0.0
+    };
+    let tabs_h = if layout == MultiHostLayout::Tabs && pane_count > 1 && !is_maximized {
+        34.0
+    } else {
+        0.0
+    };
+
+    let avail_w = (viewport_w - sidebar_w).max(200.0);
+    let avail_h = (viewport_h - header_h - banner_h - tabs_h).max(120.0);
+
+    let (g_cols, g_rows) = if pane_count <= 1 || is_maximized || layout == MultiHostLayout::Tabs {
+        (1usize, 1usize)
+    } else {
+        let c = grid_columns(pane_count, narrow).max(1);
+        (c, pane_count.div_ceil(c).max(1))
+    };
+
+    let pane_w = avail_w / (g_cols as f32);
+    let pane_h = avail_h / (g_rows as f32);
+
+    let pane_header_h = 32.0;
+    let pane_footer_h = if has_footer_bar { 40.0 } else { 0.0 };
+    let pad_x = 32.0;
+    let pad_y = 22.0;
+
+    let cols = (((pane_w - pad_x).max(120.0)) / 7.5).floor() as u16;
+    let rows = (((pane_h - pane_header_h - pane_footer_h - pad_y).max(54.0)) / 18.0).floor() as u16;
+
+    (cols.max(20), rows.max(3))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pane_grid_size_fits_single_and_split_viewports_without_clipping() {
+        let (c1, r1) = compute_pane_grid_size(
+            1240.0,
+            780.0,
+            true,
+            false,
+            1,
+            MultiHostLayout::Splits,
+            false,
+            false,
+            false,
+        );
+        assert!(c1 >= 100 && r1 >= 30, "single pane: {c1}x{r1}");
+
+        // 2x2 split on 1240x780 must shrink rows so bottom prompt stays visible
+        let (c4, r4) = compute_pane_grid_size(
+            1240.0,
+            780.0,
+            true,
+            false,
+            4,
+            MultiHostLayout::Splits,
+            false,
+            true,
+            false,
+        );
+        assert!(
+            r4 < r1 && (12..=20).contains(&r4),
+            "2x2 split pane: {c4}x{r4}"
+        );
+        assert!(c4 < c1 && c4 >= 50, "2x2 split width: {c4}x{r4}");
     }
 }

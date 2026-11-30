@@ -159,6 +159,9 @@ pub struct TerminalSnapshot {
     pub cursor_row: u16,
     pub cursor_visible: bool,
     pub bracketed_paste: bool,
+    pub scrollbar_total: u64,
+    pub scrollbar_offset: u64,
+    pub scrollbar_len: u64,
     pub lines: Vec<String>,
     pub styled_rows: Vec<Vec<StyledRun>>,
 }
@@ -172,9 +175,17 @@ impl TerminalSnapshot {
             cursor_row: 0,
             cursor_visible: true,
             bracketed_paste: false,
+            scrollbar_total: rows as u64,
+            scrollbar_offset: 0,
+            scrollbar_len: rows as u64,
             lines: Vec::new(),
             styled_rows: Vec::new(),
         }
+    }
+
+    /// True when terminal scrollback + active rows exceed the visible viewport height.
+    pub fn has_scroll_overflow(&self) -> bool {
+        self.scrollbar_total > self.scrollbar_len && self.scrollbar_len > 0
     }
 }
 
@@ -509,6 +520,20 @@ impl VtSurface {
                     && mode_cfg.value
             };
 
+            let mut sb = ffi::GhosttyTerminalScrollbar {
+                total: rows as u64,
+                offset: 0,
+                len: rows as u64,
+            };
+            // SAFETY: `self.handle` is a live `GhosttyTerminal` and `sb` matches `GhosttyTerminalScrollbar`.
+            let _ = unsafe {
+                ffi::ghostty_terminal_get(
+                    self.handle,
+                    ffi::GHOSTTY_TERMINAL_DATA_SCROLLBAR,
+                    (&mut sb as *mut ffi::GhosttyTerminalScrollbar).cast(),
+                )
+            };
+
             let lines: Vec<String> = styled_rows
                 .iter()
                 .map(|row| row.iter().map(|r| r.text.as_str()).collect::<String>())
@@ -521,6 +546,9 @@ impl VtSurface {
                 cursor_row,
                 cursor_visible,
                 bracketed_paste,
+                scrollbar_total: sb.total,
+                scrollbar_offset: sb.offset,
+                scrollbar_len: sb.len,
                 lines,
                 styled_rows,
             }
@@ -554,6 +582,9 @@ impl VtSurface {
                 cursor_row,
                 cursor_visible: true,
                 bracketed_paste: false,
+                scrollbar_total: total.max(rows) as u64,
+                scrollbar_offset: start as u64,
+                scrollbar_len: rows as u64,
                 lines,
                 styled_rows,
             }
@@ -733,5 +764,12 @@ mod tests {
             elapsed < std::time::Duration::from_secs(2),
             "20,000 styled lines should parse well under 2s; took {elapsed:?}"
         );
+        assert!(snap.has_scroll_overflow());
+        assert!(snap.scrollbar_total > snap.scrollbar_len);
+
+        let bottom_offset = snap.scrollbar_offset;
+        vt.scroll_delta(-10);
+        let scrolled = vt.snapshot();
+        assert!(scrolled.scrollbar_offset < bottom_offset);
     }
 }

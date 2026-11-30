@@ -5,20 +5,59 @@ use shellbay::ui::ShellbayApp;
 
 fn main() {
     Application::new().run(move |cx: &mut App| {
+        cx.on_window_closed(|cx| {
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
+
         let bounds = Bounds::centered(None, size(px(1240.0), px(780.0)), cx);
-        cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                titlebar: Some(TitlebarOptions {
-                    title: Some("Shellbay".into()),
-                    appears_transparent: false,
-                    traffic_light_position: None,
-                }),
-                ..Default::default()
-            },
-            |_, cx| cx.new(ShellbayApp::new),
-        )
-        .expect("failed to open Shellbay window");
+        let window_handle = cx
+            .open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    titlebar: Some(TitlebarOptions {
+                        title: Some("Shellbay".into()),
+                        appears_transparent: false,
+                        traffic_light_position: None,
+                    }),
+                    ..Default::default()
+                },
+                |window, cx| {
+                    let app = cx.new(ShellbayApp::new);
+                    let app_for_close = app.downgrade();
+                    window.on_window_should_close(cx, move |_window, cx| {
+                        let should_close = app_for_close
+                            .update(cx, |this, cx| {
+                                if this.request_quit_or_confirm(cx) {
+                                    this.shutdown_all_sessions_sync();
+                                    true
+                                } else {
+                                    false
+                                }
+                            })
+                            .unwrap_or(true);
+                        if should_close {
+                            cx.quit();
+                        }
+                        should_close
+                    });
+                    app
+                },
+            )
+            .expect("failed to open Shellbay window");
+
+        if let Ok(app_entity) = window_handle.entity(cx) {
+            let app_for_quit = app_entity.downgrade();
+            cx.on_app_quit(move |cx| {
+                let _ = app_for_quit.update(cx, |this, _| {
+                    this.shutdown_all_sessions_sync();
+                });
+                async {}
+            })
+            .detach();
+        }
 
         #[cfg(target_os = "macos")]
         configure_zoom_to_fill_screen();

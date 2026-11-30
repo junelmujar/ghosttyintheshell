@@ -3,19 +3,24 @@ use crate::terminal::{CellStyle, encode_paste};
 use crate::theme::Theme;
 use crate::ui::header::EntryRuntimeStatus;
 use gpui::{
-    AnyElement, ClipboardItem, FontStyle, FontWeight, KeyDownEvent, MouseButton, ScrollDelta,
-    ScrollWheelEvent, SharedString, Window, div, prelude::*, px, rgb,
+    Animation, AnimationExt, AnyElement, ClipboardItem, FontStyle, FontWeight, KeyDownEvent,
+    MouseButton, MouseDownEvent, ScrollDelta, ScrollWheelEvent, SharedString, Window, canvas, div,
+    prelude::*, pulsating_between, px, rgb,
 };
+use std::cell::Cell;
 use std::rc::Rc;
+use std::time::Duration;
 
 pub type TerminalInputCallback = Rc<dyn Fn(Vec<u8>, &mut Window, &mut gpui::App)>;
 pub type TerminalScrollCallback = Rc<dyn Fn(isize, &mut Window, &mut gpui::App)>;
 pub type TerminalActionCallback = Rc<dyn Fn(&mut Window, &mut gpui::App)>;
+pub type TerminalThumbDragStart = Rc<dyn Fn(f32, f32, f32, f32, &mut Window, &mut gpui::App)>;
 
 pub struct TerminalPaneCallbacks {
     pub on_focus: TerminalActionCallback,
     pub on_input: TerminalInputCallback,
     pub on_scroll: TerminalScrollCallback,
+    pub on_thumb_drag_start: TerminalThumbDragStart,
     pub on_close: TerminalActionCallback,
     pub on_reconnect: TerminalActionCallback,
     pub on_toggle_maximize: Option<TerminalActionCallback>,
@@ -24,12 +29,14 @@ pub struct TerminalPaneCallbacks {
 
 /// Renders a single terminal pane (header + styled `libghostty-vt` grid + optional
 /// connecting/disconnected footer matching `ui/01`, `03`, `04`, `05`, `06`, `08`, and `09`).
+#[allow(clippy::too_many_arguments)]
 pub fn render_terminal_pane(
     id_prefix: &str,
     pane: &PaneSession,
     focused: bool,
     is_maximized: bool,
     broadcast_active: bool,
+    is_dragging_scrollbar: bool,
     theme: Theme,
     cb: TerminalPaneCallbacks,
 ) -> AnyElement {
@@ -43,7 +50,10 @@ pub fn render_terminal_pane(
     let on_close_ftr = cb.on_close;
     let on_reconnect = cb.on_reconnect;
     let on_focus = cb.on_focus;
-    let on_scroll = cb.on_scroll;
+    let on_scroll_wheel_cb = cb.on_scroll.clone();
+    let on_scroll_page_up = cb.on_scroll.clone();
+    let on_scroll_page_down = cb.on_scroll;
+    let on_thumb_drag_start = cb.on_thumb_drag_start;
     let on_toggle_maximize = cb.on_toggle_maximize;
     let on_toggle_broadcast_exclude = cb.on_toggle_broadcast_exclude;
 
@@ -159,13 +169,15 @@ pub fn render_terminal_pane(
         .child(header_actions);
 
     let snap = &pane.snapshot;
+    let has_overflow = snap.has_scroll_overflow();
     let mut rows_col = div()
         .flex()
         .flex_col()
         .flex_1()
         .w_full()
         .overflow_hidden()
-        .px(px(12.0))
+        .pl(px(12.0))
+        .pr(if has_overflow { px(18.0) } else { px(12.0) })
         .py(px(10.0))
         .font_family("Menlo")
         .text_xs()
@@ -203,7 +215,8 @@ pub fn render_terminal_pane(
                     if !before.is_empty() {
                         row_div = row_div.child(render_styled_span(&before, run.style, theme));
                     }
-                    row_div = row_div.child(render_cursor_cell(cursor_ch, focused, theme));
+                    row_div =
+                        row_div.child(render_cursor_cell(id_prefix, cursor_ch, focused, theme));
                     if !after.is_empty() {
                         row_div = row_div.child(render_styled_span(&after, run.style, theme));
                     }
@@ -220,7 +233,7 @@ pub fn render_terminal_pane(
             if pad > 0 {
                 row_div = row_div.child(div().child(" ".repeat(pad)));
             }
-            row_div = row_div.child(render_cursor_cell(' ', focused, theme));
+            row_div = row_div.child(render_cursor_cell(id_prefix, ' ', focused, theme));
         }
 
         rows_col = rows_col.child(row_div);
@@ -370,11 +383,118 @@ pub fn render_terminal_pane(
                 ScrollDelta::Pixels(pt) => -(f32::from(pt.y) / 18.0).round() as isize,
             };
             if dy != 0 {
-                on_scroll(dy, window, cx);
+                on_scroll_wheel_cb(dy, window, cx);
             }
         })
         .child(header)
-        .child(rows_col)
+        .child(
+            div()
+                .relative()
+                .flex()
+                .flex_1()
+                .w_full()
+                .min_h(px(0.0))
+                .overflow_hidden()
+                .child(rows_col)
+                .when(has_overflow, |el| {
+                    let total = snap.scrollbar_total.max(1) as f32;
+                    let len = snap.scrollbar_len.min(snap.scrollbar_total).max(1) as f32;
+                    let max_offset = snap.scrollbar_total.saturating_sub(snap.scrollbar_len) as f32;
+                    let offset = (snap.scrollbar_offset as f32).min(max_offset);
+                    let thumb_frac = (len / total).clamp(0.08, 1.0);
+                    let remaining_frac = (1.0 - thumb_frac).max(0.0);
+                    let top_frac = if max_offset > 0.0 {
+                        (offset / max_offset) * remaining_frac
+                    } else {
+                        remaining_frac
+                    };
+                    let bottom_frac = (remaining_frac - top_frac).max(0.0);
+                    let page_rows = (snap.rows.max(4) as isize).saturating_sub(2);
+                    let track_height = Rc::new(Cell::new(
+                        ((snap.rows.max(1) as f32) * 18.0 + 12.0).max(24.0),
+                    ));
+                    let track_height_measure = Rc::clone(&track_height);
+
+                    el.child(
+                        div()
+                            .id(SharedString::from(format!("{id_prefix}-scrollbar")))
+                            .relative()
+                            .absolute()
+                            .top(px(4.0))
+                            .bottom(px(4.0))
+                            .right(px(3.0))
+                            .w(px(8.0))
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .rounded(px(999.0))
+                            .bg(theme.bg_pane_header)
+                            .child(
+                                canvas(
+                                    move |bounds, _, _| {
+                                        track_height_measure
+                                            .set(f32::from(bounds.size.height).max(1.0));
+                                    },
+                                    |_, _, _, _| {},
+                                )
+                                .absolute()
+                                .inset_0(),
+                            )
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("{id_prefix}-sb-up")))
+                                    .w_full()
+                                    .h(gpui::relative(top_frac))
+                                    .cursor_pointer()
+                                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                                        cx.stop_propagation();
+                                        on_scroll_page_up(-page_rows, window, cx);
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("{id_prefix}-sb-thumb")))
+                                    .w(px(5.0))
+                                    .h(gpui::relative(thumb_frac))
+                                    .rounded(px(999.0))
+                                    .cursor_pointer()
+                                    .bg(if is_dragging_scrollbar {
+                                        theme.text_primary
+                                    } else {
+                                        theme.text_muted
+                                    })
+                                    .hover(|s| s.bg(theme.text_primary))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        move |event: &MouseDownEvent, window, cx| {
+                                            cx.stop_propagation();
+                                            let travel_px =
+                                                (track_height.get() * remaining_frac).max(1.0);
+                                            on_thumb_drag_start(
+                                                f32::from(event.position.y),
+                                                offset,
+                                                max_offset,
+                                                travel_px,
+                                                window,
+                                                cx,
+                                            );
+                                        },
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("{id_prefix}-sb-down")))
+                                    .w_full()
+                                    .h(gpui::relative(bottom_frac))
+                                    .cursor_pointer()
+                                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                                        cx.stop_propagation();
+                                        on_scroll_page_down(page_rows, window, cx);
+                                    }),
+                            ),
+                    )
+                }),
+        )
         .children(footer)
         .into_any_element()
 }
@@ -412,7 +532,7 @@ fn render_styled_span(text: &str, style: CellStyle, theme: Theme) -> AnyElement 
     span.child(text.to_string()).into_any_element()
 }
 
-fn render_cursor_cell(ch: char, focused: bool, theme: Theme) -> AnyElement {
+fn render_cursor_cell(id_prefix: &str, ch: char, focused: bool, theme: Theme) -> AnyElement {
     let s = ch.to_string();
     if focused {
         div()
@@ -420,6 +540,13 @@ fn render_cursor_cell(ch: char, focused: bool, theme: Theme) -> AnyElement {
             .text_color(theme.bg_terminal)
             .min_w(px(7.5))
             .child(s)
+            .with_animation(
+                SharedString::from(format!("{id_prefix}-cursor-pulse")),
+                Animation::new(Duration::from_millis(1050))
+                    .repeat()
+                    .with_easing(pulsating_between(0.2, 1.0)),
+                |el, opacity| el.opacity(opacity),
+            )
             .into_any_element()
     } else {
         div()

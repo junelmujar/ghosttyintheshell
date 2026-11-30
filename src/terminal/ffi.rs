@@ -30,6 +30,7 @@ pub const GHOSTTY_TERMINAL_DATA_ROWS: c_int = 2;
 pub const GHOSTTY_TERMINAL_DATA_CURSOR_X: c_int = 3;
 pub const GHOSTTY_TERMINAL_DATA_CURSOR_Y: c_int = 4;
 pub const GHOSTTY_TERMINAL_DATA_CURSOR_VISIBLE: c_int = 7;
+pub const GHOSTTY_TERMINAL_DATA_SCROLLBAR: c_int = 9;
 pub const GHOSTTY_TERMINAL_DATA_MODE: c_int = 37;
 
 // GhosttyMode (DEC private mode 2004: bracketed paste, bit 15 = 0)
@@ -64,6 +65,14 @@ pub const GHOSTTY_STYLE_FLAG_ITALIC: u16 = 1 << 1;
 pub const GHOSTTY_STYLE_FLAG_FAINT: u16 = 1 << 2;
 pub const GHOSTTY_STYLE_FLAG_INVERSE: u16 = 1 << 4;
 pub const GHOSTTY_STYLE_UNDERLINE_MASK: u16 = 0x7 << 8;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GhosttyTerminalScrollbar {
+    pub total: u64,
+    pub offset: u64,
+    pub len: u64,
+}
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]

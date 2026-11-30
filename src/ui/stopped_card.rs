@@ -25,18 +25,21 @@ where
     let rows = build_summary_rows(entry);
 
     let mut table = div()
+        .flex()
+        .flex_col()
+        .flex_shrink_0()
         .w_full()
         .rounded(px(8.0))
         .bg(theme.bg_surface)
         .border_1()
-        .border_color(theme.border_subtle)
-        .overflow_hidden();
+        .border_color(theme.border_subtle);
 
     for (idx, (label, value)) in rows.into_iter().enumerate() {
         table = table.child(
             div()
                 .flex()
-                .items_center()
+                .flex_shrink_0()
+                .items_start()
                 .w_full()
                 .px(px(14.0))
                 .py(px(10.0))
@@ -48,35 +51,41 @@ where
                         .w(px(140.0))
                         .flex_shrink_0()
                         .text_xs()
+                        .line_height(px(18.0))
                         .text_color(theme.text_muted)
                         .child(label),
                 )
                 .child(
                     div()
                         .flex_1()
+                        .min_w(px(0.0))
                         .text_xs()
+                        .line_height(px(18.0))
                         .font_family("Menlo")
                         .text_color(theme.text_primary)
-                        .overflow_hidden()
                         .child(value),
                 ),
         );
     }
 
     div()
+        .id("stopped-card-scroll")
         .flex()
         .flex_1()
         .size_full()
+        .min_h(px(0.0))
+        .overflow_y_scroll()
         .items_center()
         .justify_center()
-        .px(px(24.0))
+        .p(px(24.0))
         .bg(theme.bg_terminal)
         .child(
             div()
                 .flex()
                 .flex_col()
-                .w_full()
-                .max_w(px(520.0))
+                .flex_shrink_0()
+                .w(px(520.0))
+                .max_w_full()
                 .gap(px(16.0))
                 .child(
                     div()
