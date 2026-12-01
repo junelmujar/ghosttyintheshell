@@ -11,8 +11,12 @@ A native macOS terminal command, multi-host SSH fleet, and multi-command AWS ses
 - **Multi-Command AWS Sessions**:
   - **Sequential mode**: Run ordered commands (`set -e`) in one terminal with `AWS_PROFILE` and `AWS_REGION` injected via process environment.
   - **Parallel mode**: Run optional pre-flight setup commands (such as `aws sso login`) in a visible setup pane, then automatically fan out into one terminal pane per session command on exit `0`.
-- **GPU-Rendered Terminal Engine**: Powered by [libghostty-vt 1.0](https://lib.ghostty.org/vt/installing.html) (`1.0.1` SIMD-accelerated VT parser) on dedicated OS worker threads with `libc::poll` I/O, 120 Hz frame coalescing, bounded scrollback (`10,000` lines default), and `DEC 2004` bracketed-paste tracking (raw paste at SSH password prompts, bracketed paste inside shells).
-- **Native macOS Experience**: Native titlebar, zoom-to-fill-screen maximize, Dark & Light themes with macOS appearance sync, and a responsive narrow-window sidebar drawer.
+- **Per-Category Folders & Entry Duplication**:
+  - Organize **Commands**, **SSH Connections**, and **AWS Sessions** into collapsible folders with aggregate running/connecting status dots, right-click folder actions (`New entry here`, `Rename...`, `Expand`/`Collapse`, `Delete folder` keeping entries at root), and `Move to folder` in the entry context menu and entry modal.
+  - Search filters across both entry fields and folder names, auto-expanding folders with matches.
+  - Duplicate any entry within its category and folder (with smart non-colliding `copy` / `copy 2` naming) via the context menu, Edit modal, header button, or `⌘D`.
+- **GPU-Rendered Terminal Engine & Selection**: Powered by [libghostty-vt 1.0](https://lib.ghostty.org/vt/installing.html) (`1.0.1` SIMD-accelerated VT parser) on dedicated OS worker threads with `libc::poll` I/O, 120 Hz frame coalescing, bounded scrollback (`10,000` lines default), mouse text selection (click-drag, double-click word, triple-click line, `Shift+Click`, `⌘C` copy), draggable scrollbars, and `DEC 2004` bracketed-paste tracking (raw paste at SSH password prompts, bracketed paste inside shells).
+- **Native macOS Experience**: Native titlebar, zoom-to-fill-screen maximize, Dark & Light themes with macOS appearance sync, a responsive narrow-window sidebar drawer, full `Tab` / `Shift+Tab` keyboard navigation inside modal forms, and an active-session quit confirmation dialog.
 
 ## Security & Process Isolation
 
@@ -28,14 +32,16 @@ A native macOS terminal command, multi-host SSH fleet, and multi-command AWS ses
 | --- | --- |
 | `⌘↵` | Start or stop the selected entry |
 | `⌘N` | Create a new entry |
+| `⌘D` | Duplicate the selected entry (in its category & folder) |
 | `⌘F` | Focus the sidebar filter |
 | `⌘B` | Toggle the sidebar (or narrow-window drawer) |
 | `⌘1`–`⌘9` | Focus pane or tab 1–9 |
 | `⌘[` / `⌘]` or `⌃Tab` / `⌃⇧Tab` | Cycle focus across panes |
 | `⌘W` | Close the active pane |
-| `⌘C` / `⌘V` | Copy visible output / paste (respecting `DEC 2004` bracketed-paste mode) |
-| `Esc` | Close modal/menu/drawer, or restore a maximized pane |
-| `⌘Q` | Cleanly stop all sessions and quit |
+| `⌘C` / `⌘V` | Copy selected terminal text (or visible output) / paste (respecting `DEC 2004` bracketed-paste mode) |
+| `Tab` / `⇧Tab` | Move forward / backward through fields, checkboxes, and buttons in modal forms (`Space` / `Enter` to activate) |
+| `Esc` | Close modal/menu/drawer, clear terminal text selection, or restore a maximized pane |
+| `⌘Q` | Confirm if sessions are running, then cleanly stop all sessions and quit |
 
 ## Prerequisites
 
