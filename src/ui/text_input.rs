@@ -111,6 +111,18 @@ impl TextInput {
         cx.notify();
     }
 
+    /// Focuses this input and schedules scrolling the caret into view on the next paint.
+    pub fn focus_and_reveal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus_handle);
+        self.scroll_cursor_into_view.set(true);
+        cx.notify();
+    }
+
+    /// Returns the most recently painted window bounds of this input, if laid out.
+    pub fn last_bounds(&self) -> Option<Bounds<Pixels>> {
+        self.last_bounds.get()
+    }
+
     /// Returns the ordered non-empty selected byte range, if any.
     pub fn selected_range(&self) -> Option<Range<usize>> {
         let anchor = self.clamp_byte(self.selection_anchor?);
@@ -796,6 +808,8 @@ impl TextInput {
                 }
                 cx.stop_propagation();
             }
+            // Let Tab / Shift+Tab bubble to enclosing modal forms for focus traversal.
+            "tab" => {}
             _ => {
                 if let Some(key_char) = &ks.key_char
                     && !key_char.is_empty()
@@ -1023,6 +1037,20 @@ fn line_ranges(s: &str) -> Vec<Range<usize>> {
     ranges
 }
 
+/// Computes the next focusable control index for `Tab` (`reverse = false`) or
+/// `Shift+Tab` (`reverse = true`) traversal with wrap-around.
+pub fn next_tab_index(current: Option<usize>, len: usize, reverse: bool) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    match current {
+        None => Some(if reverse { len - 1 } else { 0 }),
+        Some(idx) if idx >= len => Some(if reverse { len - 1 } else { 0 }),
+        Some(idx) if reverse => Some(if idx == 0 { len - 1 } else { idx - 1 }),
+        Some(idx) => Some((idx + 1) % len),
+    }
+}
+
 impl Render for TextInput {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.render_with_theme(Theme::dark(), window, cx)
@@ -1038,5 +1066,27 @@ mod tests {
         assert_eq!(line_ranges("hello"), vec![0..5]);
         assert_eq!(line_ranges("a\nbc\n"), vec![0..1, 2..4, 5..5]);
         assert_eq!(line_ranges(""), vec![0..0]);
+    }
+
+    #[test]
+    fn next_tab_index_wraps_forward_backward_and_unfocused() {
+        assert_eq!(next_tab_index(None, 0, false), None);
+        assert_eq!(next_tab_index(Some(0), 0, true), None);
+
+        // Unfocused initial entry
+        assert_eq!(next_tab_index(None, 4, false), Some(0));
+        assert_eq!(next_tab_index(None, 4, true), Some(3));
+
+        // Forward wrap-around
+        assert_eq!(next_tab_index(Some(0), 4, false), Some(1));
+        assert_eq!(next_tab_index(Some(3), 4, false), Some(0));
+
+        // Reverse wrap-around
+        assert_eq!(next_tab_index(Some(2), 4, true), Some(1));
+        assert_eq!(next_tab_index(Some(0), 4, true), Some(3));
+
+        // Out-of-bounds current index
+        assert_eq!(next_tab_index(Some(10), 3, false), Some(0));
+        assert_eq!(next_tab_index(Some(10), 3, true), Some(2));
     }
 }

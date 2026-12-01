@@ -3,12 +3,44 @@ use std::collections::BTreeMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub type EntryId = String;
+pub type FolderId = String;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EntryCategory {
+    Command,
+    Ssh,
+    AwsSession,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Folder {
+    pub id: FolderId,
+    pub name: String,
+    pub category: EntryCategory,
+    #[serde(default)]
+    pub collapsed: bool,
+}
+
+impl Folder {
+    pub fn new(id: impl Into<FolderId>, name: impl Into<String>, category: EntryCategory) -> Self {
+        Self {
+            id: id.into(),
+            name: name.into(),
+            category,
+            collapsed: false,
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Entry {
     pub id: EntryId,
     pub name: String,
     pub kind: EntryKind,
+    /// Optional folder within this entry's category.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder_id: Option<FolderId>,
     /// Unix epoch seconds of the most recent run, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_run_epoch_secs: Option<u64>,
@@ -20,6 +52,7 @@ impl Entry {
             id: id.into(),
             name: name.into(),
             kind: EntryKind::Command(cfg),
+            folder_id: None,
             last_run_epoch_secs: None,
         }
     }
@@ -29,6 +62,7 @@ impl Entry {
             id: id.into(),
             name: name.into(),
             kind: EntryKind::Ssh(cfg),
+            folder_id: None,
             last_run_epoch_secs: None,
         }
     }
@@ -42,8 +76,13 @@ impl Entry {
             id: id.into(),
             name: name.into(),
             kind: EntryKind::AwsSession(cfg),
+            folder_id: None,
             last_run_epoch_secs: None,
         }
+    }
+
+    pub fn category(&self) -> EntryCategory {
+        self.kind.category()
     }
 
     pub fn is_command(&self) -> bool {
@@ -197,6 +236,16 @@ pub enum EntryKind {
     Command(CommandConfig),
     Ssh(SshConfig),
     AwsSession(AwsSessionConfig),
+}
+
+impl EntryKind {
+    pub fn category(&self) -> EntryCategory {
+        match self {
+            Self::Command(_) => EntryCategory::Command,
+            Self::Ssh(_) => EntryCategory::Ssh,
+            Self::AwsSession(_) => EntryCategory::AwsSession,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -391,6 +440,49 @@ pub fn generate_entry_id(prefix: &str) -> EntryId {
     format!("{prefix}-{nanos:x}-{seq}")
 }
 
+/// Generate a lightweight, dependency-free unique folder ID.
+pub fn generate_folder_id() -> FolderId {
+    generate_entry_id("fld")
+}
+
+/// Computes a non-colliding duplicate name (`<base> copy`, `<base> copy 2`, …) given existing names.
+pub fn next_duplicate_name<'a>(
+    base_name: &str,
+    existing_names: impl IntoIterator<Item = &'a str>,
+) -> String {
+    let taken: std::collections::HashSet<String> = existing_names
+        .into_iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .collect();
+
+    let stem = strip_copy_suffix(base_name.trim());
+    let first = format!("{stem} copy");
+    if !taken.contains(&first.to_ascii_lowercase()) {
+        return first;
+    }
+    let mut n = 2usize;
+    loop {
+        let candidate = format!("{stem} copy {n}");
+        if !taken.contains(&candidate.to_ascii_lowercase()) {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+fn strip_copy_suffix(name: &str) -> &str {
+    if let Some(stem) = name.strip_suffix(" copy") {
+        return stem.trim_end();
+    }
+    if let Some((prefix, tail)) = name.rsplit_once(" copy ")
+        && !tail.is_empty()
+        && tail.chars().all(|c| c.is_ascii_digit())
+    {
+        return prefix.trim_end();
+    }
+    name
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -463,5 +555,51 @@ mod tests {
         assert!(json.contains("\"type\":\"aws_session\""));
         let decoded: Entry = serde_json::from_str(&json).expect("deserialize aws entry");
         assert_eq!(decoded, entry);
+    }
+
+    #[test]
+    fn folder_and_entry_folder_id_roundtrip_and_stay_backward_compatible() {
+        let folder = Folder::new("fld-1", "Production", EntryCategory::Ssh);
+        let f_json = serde_json::to_string(&folder).expect("serialize folder");
+        let f_dec: Folder = serde_json::from_str(&f_json).expect("deserialize folder");
+        assert_eq!(f_dec, folder);
+
+        // Legacy JSON without `folder_id` deserializes cleanly to `None`.
+        let legacy =
+            r#"{"id":"cmd-1","name":"Dev","kind":{"type":"command","command":"pnpm dev"}}"#;
+        let legacy_entry: Entry = serde_json::from_str(legacy).expect("deserialize legacy entry");
+        assert_eq!(legacy_entry.folder_id, None);
+        assert_eq!(legacy_entry.category(), EntryCategory::Command);
+
+        // With `folder_id` populated, roundtrips cleanly.
+        let mut with_folder = legacy_entry;
+        with_folder.folder_id = Some("fld-1".into());
+        let json = serde_json::to_string(&with_folder).expect("serialize entry with folder");
+        assert!(json.contains("\"folder_id\":\"fld-1\""));
+        let decoded: Entry = serde_json::from_str(&json).expect("deserialize entry with folder");
+        assert_eq!(decoded.folder_id.as_deref(), Some("fld-1"));
+    }
+
+    #[test]
+    fn next_duplicate_name_avoids_collisions_and_strips_copy_suffix() {
+        assert_eq!(
+            next_duplicate_name("Web fleet", ["Web fleet"]),
+            "Web fleet copy"
+        );
+        assert_eq!(
+            next_duplicate_name("Web fleet", ["Web fleet", "web fleet copy"]),
+            "Web fleet copy 2"
+        );
+        assert_eq!(
+            next_duplicate_name("Web fleet copy", ["Web fleet", "Web fleet copy"]),
+            "Web fleet copy 2"
+        );
+        assert_eq!(
+            next_duplicate_name(
+                "Web fleet copy 2",
+                ["Web fleet", "Web fleet copy", "Web fleet copy 2"]
+            ),
+            "Web fleet copy 3"
+        );
     }
 }

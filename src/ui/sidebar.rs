@@ -1,4 +1,4 @@
-use crate::model::{Entry, EntryId};
+use crate::model::{Entry, EntryCategory, EntryId, Folder, FolderId};
 use crate::theme::Theme;
 use crate::ui::header::{EntryRuntimeStatus, entry_icon_glyph};
 use crate::ui::text_input::TextInput;
@@ -11,6 +11,7 @@ use std::rc::Rc;
 
 pub struct SidebarProps<'a> {
     pub entries: &'a [Entry],
+    pub folders: &'a [Folder],
     pub filter_query: &'a str,
     pub selected_id: Option<&'a str>,
     pub hovered_id: Option<&'a str>,
@@ -24,6 +25,10 @@ pub struct SidebarProps<'a> {
 pub type SidebarEntryAction = Rc<dyn Fn(EntryId, &mut Window, &mut gpui::App)>;
 pub type SidebarHoverAction = Rc<dyn Fn(Option<EntryId>, &mut Window, &mut gpui::App)>;
 pub type SidebarContextAction = Rc<dyn Fn(EntryId, Point<Pixels>, &mut Window, &mut gpui::App)>;
+pub type SidebarNewFolderAction = Rc<dyn Fn(EntryCategory, &mut Window, &mut gpui::App)>;
+pub type SidebarFolderAction = Rc<dyn Fn(FolderId, &mut Window, &mut gpui::App)>;
+pub type SidebarFolderContextAction =
+    Rc<dyn Fn(FolderId, Point<Pixels>, &mut Window, &mut gpui::App)>;
 pub type SidebarAction = Rc<dyn Fn(&mut Window, &mut gpui::App)>;
 pub type SidebarThumbDragStart = Rc<dyn Fn(f32, f32, f32, f32, &mut Window, &mut gpui::App)>;
 
@@ -32,6 +37,9 @@ pub struct SidebarCallbacks {
     pub on_hover: SidebarHoverAction,
     pub on_toggle_run: SidebarEntryAction,
     pub on_context_menu: SidebarContextAction,
+    pub on_new_folder: SidebarNewFolderAction,
+    pub on_toggle_folder: SidebarFolderAction,
+    pub on_folder_context_menu: SidebarFolderContextAction,
     pub on_stop_all: SidebarAction,
     pub on_new_entry: SidebarAction,
     pub on_thumb_drag_start: SidebarThumbDragStart,
@@ -46,26 +54,6 @@ pub fn render_sidebar(
     cx: &mut gpui::App,
     cb: SidebarCallbacks,
 ) -> AnyElement {
-    let commands: Vec<&Entry> = props
-        .entries
-        .iter()
-        .filter(|e| e.is_command() && e.matches_filter(props.filter_query))
-        .collect();
-    let ssh_entries: Vec<&Entry> = props
-        .entries
-        .iter()
-        .filter(|e| e.is_ssh() && e.matches_filter(props.filter_query))
-        .collect();
-    let aws_entries: Vec<&Entry> = props
-        .entries
-        .iter()
-        .filter(|e| e.is_aws_session() && e.matches_filter(props.filter_query))
-        .collect();
-
-    let total_commands = props.entries.iter().filter(|e| e.is_command()).count();
-    let total_ssh = props.entries.iter().filter(|e| e.is_ssh()).count();
-    let total_aws = props.entries.iter().filter(|e| e.is_aws_session()).count();
-
     let filter_el = filter_input.update(cx, |input, cx| {
         input
             .render_with_theme(theme, window, cx)
@@ -95,26 +83,10 @@ pub fn render_sidebar(
         .pb(px(12.0))
         .gap(px(14.0));
 
+    list = list.child(render_section(EntryCategory::Command, &props, theme, &cb));
+    list = list.child(render_section(EntryCategory::Ssh, &props, theme, &cb));
     list = list.child(render_section(
-        "COMMANDS",
-        total_commands,
-        &commands,
-        &props,
-        theme,
-        &cb,
-    ));
-    list = list.child(render_section(
-        "SSH CONNECTIONS",
-        total_ssh,
-        &ssh_entries,
-        &props,
-        theme,
-        &cb,
-    ));
-    list = list.child(render_section(
-        "AWS SESSIONS",
-        total_aws,
-        &aws_entries,
+        EntryCategory::AwsSession,
         &props,
         theme,
         &cb,
@@ -311,13 +283,33 @@ pub fn render_sidebar(
 }
 
 fn render_section(
-    title: &'static str,
-    total_count: usize,
-    entries: &[&Entry],
+    category: EntryCategory,
     props: &SidebarProps<'_>,
     theme: Theme,
     cb: &SidebarCallbacks,
 ) -> AnyElement {
+    let (title, slug) = match category {
+        EntryCategory::Command => ("COMMANDS", "commands"),
+        EntryCategory::Ssh => ("SSH CONNECTIONS", "ssh"),
+        EntryCategory::AwsSession => ("AWS SESSIONS", "aws"),
+    };
+
+    let all_cat_entries: Vec<&Entry> = props
+        .entries
+        .iter()
+        .filter(|e| e.category() == category)
+        .collect();
+    let total_count = all_cat_entries.len();
+    let cat_folders: Vec<&Folder> = props
+        .folders
+        .iter()
+        .filter(|f| f.category == category)
+        .collect();
+
+    let query = props.filter_query.trim().to_ascii_lowercase();
+    let is_filtering = !query.is_empty();
+
+    let on_new_folder = cb.on_new_folder.clone();
     let mut section = div().flex().flex_col().gap(px(4.0)).child(
         div()
             .flex()
@@ -328,10 +320,116 @@ fn render_section(
             .text_xs()
             .text_color(theme.text_muted)
             .child(title)
-            .child(total_count.to_string()),
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(total_count.to_string())
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("sidebar-new-folder-{slug}")))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .w(px(18.0))
+                            .h(px(18.0))
+                            .rounded(px(4.0))
+                            .text_xs()
+                            .text_color(theme.text_muted)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme.bg_surface_hover).text_color(theme.text_primary))
+                            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                                cx.stop_propagation();
+                                on_new_folder(category, window, cx);
+                            })
+                            .child("+"),
+                    ),
+            ),
     );
 
-    if entries.is_empty() {
+    let mut rendered_any = false;
+
+    for folder in &cat_folders {
+        let folder_entries_all: Vec<&Entry> = all_cat_entries
+            .iter()
+            .copied()
+            .filter(|e| e.folder_id.as_deref() == Some(folder.id.as_str()))
+            .collect();
+        let folder_name_matches = is_filtering && folder.name.to_ascii_lowercase().contains(&query);
+        let visible_children: Vec<&Entry> = if !is_filtering || folder_name_matches {
+            folder_entries_all.clone()
+        } else {
+            folder_entries_all
+                .iter()
+                .copied()
+                .filter(|e| e.matches_filter(props.filter_query))
+                .collect()
+        };
+
+        if is_filtering && !folder_name_matches && visible_children.is_empty() {
+            continue;
+        }
+
+        rendered_any = true;
+        let is_expanded = !folder.collapsed || is_filtering;
+        let agg_dot = aggregate_folder_dot(&folder_entries_all, props.statuses, theme);
+
+        section = section.child(render_folder_row(
+            folder,
+            folder_entries_all.len(),
+            is_expanded,
+            agg_dot,
+            theme,
+            cb,
+        ));
+
+        if is_expanded {
+            let mut children_col = div()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .ml(px(10.0))
+                .pl(px(8.0))
+                .border_l_1()
+                .border_color(theme.border_subtle);
+
+            if visible_children.is_empty() {
+                children_col = children_col.child(
+                    div()
+                        .px(px(6.0))
+                        .py(px(4.0))
+                        .text_xs()
+                        .text_color(theme.text_muted)
+                        .child("Empty folder"),
+                );
+            } else {
+                for entry in visible_children {
+                    children_col = children_col.child(render_entry_row(entry, props, theme, cb));
+                }
+            }
+            section = section.child(children_col);
+        }
+    }
+
+    let ungrouped: Vec<&Entry> = all_cat_entries
+        .iter()
+        .copied()
+        .filter(|e| {
+            let in_known_folder = e
+                .folder_id
+                .as_deref()
+                .is_some_and(|fid| cat_folders.iter().any(|f| f.id == fid));
+            !in_known_folder && e.matches_filter(props.filter_query)
+        })
+        .collect();
+
+    for entry in ungrouped {
+        rendered_any = true;
+        section = section.child(render_entry_row(entry, props, theme, cb));
+    }
+
+    if !rendered_any {
         section = section.child(
             div()
                 .px(px(8.0))
@@ -340,13 +438,96 @@ fn render_section(
                 .text_color(theme.text_muted)
                 .child("No matching entries"),
         );
-    } else {
-        for entry in entries {
-            section = section.child(render_entry_row(entry, props, theme, cb));
-        }
     }
 
     section.into_any_element()
+}
+
+fn aggregate_folder_dot(
+    entries: &[&Entry],
+    statuses: &HashMap<EntryId, EntryRuntimeStatus>,
+    theme: Theme,
+) -> Option<gpui::Rgba> {
+    let mut has_amber = false;
+    for entry in entries {
+        match statuses
+            .get(&entry.id)
+            .copied()
+            .unwrap_or(EntryRuntimeStatus::Stopped)
+        {
+            EntryRuntimeStatus::Running => return Some(theme.accent_green),
+            EntryRuntimeStatus::Connecting | EntryRuntimeStatus::Disconnected => {
+                has_amber = true;
+            }
+            EntryRuntimeStatus::Stopped => {}
+        }
+    }
+    if has_amber {
+        Some(theme.status_amber)
+    } else {
+        None
+    }
+}
+
+fn render_folder_row(
+    folder: &Folder,
+    entry_count: usize,
+    is_expanded: bool,
+    agg_dot: Option<gpui::Rgba>,
+    theme: Theme,
+    cb: &SidebarCallbacks,
+) -> AnyElement {
+    let id_click = folder.id.clone();
+    let id_right = folder.id.clone();
+    let on_toggle_folder = cb.on_toggle_folder.clone();
+    let on_folder_context_menu = cb.on_folder_context_menu.clone();
+
+    div()
+        .id(SharedString::from(format!("sidebar-folder-{}", folder.id)))
+        .flex()
+        .items_center()
+        .gap(px(6.0))
+        .w_full()
+        .px(px(6.0))
+        .py(px(5.0))
+        .rounded(px(6.0))
+        .cursor_pointer()
+        .hover(|s| s.bg(theme.bg_surface_hover))
+        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+            on_toggle_folder(id_click.clone(), window, cx);
+        })
+        .on_mouse_down(MouseButton::Right, move |event, window, cx| {
+            on_folder_context_menu(id_right.clone(), event.position, window, cx);
+        })
+        .child(
+            div()
+                .w(px(12.0))
+                .text_xs()
+                .text_color(theme.text_muted)
+                .child(if is_expanded { "▾" } else { "▸" }),
+        )
+        .child(div().text_xs().text_color(theme.text_muted).child("◫"))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.text_primary)
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .child(folder.name.clone()),
+        )
+        .when_some(agg_dot, |el, dot_color| {
+            el.child(div().w(px(7.0)).h(px(7.0)).rounded(px(999.0)).bg(dot_color))
+        })
+        .child(
+            div()
+                .text_xs()
+                .text_color(theme.text_muted)
+                .child(entry_count.to_string()),
+        )
+        .into_any_element()
 }
 
 fn render_entry_row(
@@ -522,4 +703,49 @@ fn render_entry_row(
                 .into_any_element()
         })
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{CommandConfig, EntryKind};
+
+    fn dummy_cmd(id: &str) -> Entry {
+        Entry {
+            id: id.to_string(),
+            name: id.to_string(),
+            kind: EntryKind::Command(CommandConfig {
+                command: "echo ok".to_string(),
+                working_dir: None,
+                env: Default::default(),
+                restart_on_exit: false,
+            }),
+            folder_id: None,
+            last_run_epoch_secs: None,
+        }
+    }
+
+    #[test]
+    fn aggregate_folder_dot_prioritizes_running_then_amber_then_none() {
+        let e1 = dummy_cmd("c1");
+        let e2 = dummy_cmd("c2");
+        let entries = [&e1, &e2];
+
+        for theme in [Theme::dark(), Theme::light()] {
+            let mut statuses = HashMap::new();
+            assert_eq!(aggregate_folder_dot(&entries, &statuses, theme), None);
+
+            statuses.insert("c2".to_string(), EntryRuntimeStatus::Connecting);
+            assert_eq!(
+                aggregate_folder_dot(&entries, &statuses, theme),
+                Some(theme.status_amber)
+            );
+
+            statuses.insert("c1".to_string(), EntryRuntimeStatus::Running);
+            assert_eq!(
+                aggregate_folder_dot(&entries, &statuses, theme),
+                Some(theme.accent_green)
+            );
+        }
+    }
 }

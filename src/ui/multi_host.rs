@@ -2,20 +2,26 @@ use crate::model::MultiHostLayout;
 use crate::session::{EntrySession, PaneId, PaneSession};
 use crate::theme::Theme;
 use crate::ui::header::EntryRuntimeStatus;
-use crate::ui::terminal_view::{TerminalPaneCallbacks, render_terminal_pane};
+use crate::ui::terminal_view::{
+    TerminalPaneCallbacks, TerminalSelection, TerminalSelectionStart, render_terminal_pane,
+};
 use gpui::{AnyElement, FontWeight, MouseButton, SharedString, Window, div, prelude::*, px};
+use std::collections::HashMap;
 use std::rc::Rc;
 
 pub type PaneIdAction = Rc<dyn Fn(PaneId, &mut Window, &mut gpui::App)>;
 pub type PaneIdInputAction = Rc<dyn Fn(PaneId, Vec<u8>, &mut Window, &mut gpui::App)>;
 pub type PaneIdScrollAction = Rc<dyn Fn(PaneId, isize, &mut Window, &mut gpui::App)>;
 pub type PaneIdThumbDragStart = Rc<dyn Fn(PaneId, f32, f32, f32, f32, &mut Window, &mut gpui::App)>;
+pub type PaneIdSelectionStart =
+    Rc<dyn Fn(PaneId, TerminalSelectionStart, &mut Window, &mut gpui::App)>;
 
 pub struct MultiHostCallbacks {
     pub on_focus_pane: PaneIdAction,
     pub on_input_pane: PaneIdInputAction,
     pub on_scroll_pane: PaneIdScrollAction,
     pub on_thumb_drag_start: PaneIdThumbDragStart,
+    pub on_selection_start: PaneIdSelectionStart,
     pub on_close_pane: PaneIdAction,
     pub on_reconnect_pane: PaneIdAction,
     pub on_toggle_maximize: PaneIdAction,
@@ -30,6 +36,7 @@ pub struct MultiHostProps<'a> {
     pub focused_pane_id: Option<PaneId>,
     pub maximized_pane_id: Option<PaneId>,
     pub dragging_scrollbar_pane_id: Option<PaneId>,
+    pub selections: &'a HashMap<PaneId, TerminalSelection>,
     pub narrow: bool,
 }
 
@@ -52,6 +59,7 @@ pub fn format_broadcast_banner(connected: usize, included: usize, total: usize) 
 pub fn render_session_panes(
     props: MultiHostProps<'_>,
     theme: Theme,
+    window: &Window,
     cb: MultiHostCallbacks,
 ) -> AnyElement {
     let panes = &props.session.panes;
@@ -76,7 +84,9 @@ pub fn render_session_panes(
             false,
             false,
             dragging_sb,
+            props.selections.get(&pane.id).copied(),
             theme,
+            window,
             &cb,
         );
     }
@@ -119,7 +129,9 @@ pub fn render_session_panes(
             true,
             props.broadcast_enabled,
             props.dragging_scrollbar_pane_id == Some(pane.id),
+            props.selections.get(&pane.id).copied(),
             theme,
+            window,
             &cb,
         )
     } else {
@@ -130,7 +142,9 @@ pub fn render_session_panes(
                 active_pane_id,
                 props.broadcast_enabled,
                 props.dragging_scrollbar_pane_id,
+                props.selections,
                 theme,
+                window,
                 &cb,
             ),
             MultiHostLayout::Splits => render_splits_grid(
@@ -139,8 +153,10 @@ pub fn render_session_panes(
                 active_pane_id,
                 props.broadcast_enabled,
                 props.dragging_scrollbar_pane_id,
+                props.selections,
                 props.narrow,
                 theme,
+                window,
                 &cb,
             ),
         }
@@ -157,13 +173,16 @@ pub fn render_session_panes(
         .into_any_element()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_tabs_view(
     entry_id: &str,
     panes: &[PaneSession],
     active_pane_id: PaneId,
     broadcast_enabled: bool,
     dragging_scrollbar_pane_id: Option<PaneId>,
+    selections: &HashMap<PaneId, TerminalSelection>,
     theme: Theme,
+    window: &Window,
     cb: &MultiHostCallbacks,
 ) -> AnyElement {
     let mut tab_bar = div()
@@ -233,7 +252,9 @@ fn render_tabs_view(
         false,
         broadcast_enabled,
         dragging_scrollbar_pane_id == Some(active_pane.id),
+        selections.get(&active_pane.id).copied(),
         theme,
+        window,
         cb,
     );
 
@@ -255,8 +276,10 @@ fn render_splits_grid(
     active_pane_id: PaneId,
     broadcast_enabled: bool,
     dragging_scrollbar_pane_id: Option<PaneId>,
+    selections: &HashMap<PaneId, TerminalSelection>,
     narrow: bool,
     theme: Theme,
+    window: &Window,
     cb: &MultiHostCallbacks,
 ) -> AnyElement {
     let cols = grid_columns(panes.len(), narrow);
@@ -281,7 +304,9 @@ fn render_splits_grid(
                 false,
                 broadcast_enabled,
                 dragging_scrollbar_pane_id == Some(pane.id),
+                selections.get(&pane.id).copied(),
                 theme,
+                window,
                 cb,
             );
             row = row.child(
@@ -319,7 +344,9 @@ fn render_one_pane(
     is_maximized: bool,
     broadcast_active: bool,
     is_dragging_scrollbar: bool,
+    selection: Option<TerminalSelection>,
     theme: Theme,
+    window: &Window,
     cb: &MultiHostCallbacks,
 ) -> AnyElement {
     let pid = pane.id;
@@ -327,6 +354,7 @@ fn render_one_pane(
     let on_input = cb.on_input_pane.clone();
     let on_scroll = cb.on_scroll_pane.clone();
     let on_thumb_drag = cb.on_thumb_drag_start.clone();
+    let on_sel_start = cb.on_selection_start.clone();
     let on_close = cb.on_close_pane.clone();
     let on_reconnect = cb.on_reconnect_pane.clone();
     let on_max = if show_maximize {
@@ -355,13 +383,18 @@ fn render_one_pane(
         is_maximized,
         broadcast_active,
         is_dragging_scrollbar,
+        selection,
         theme,
+        window,
         TerminalPaneCallbacks {
             on_focus: Rc::new(move |window, cx| on_focus(pid, window, cx)),
             on_input: Rc::new(move |bytes, window, cx| on_input(pid, bytes, window, cx)),
             on_scroll: Rc::new(move |delta, window, cx| on_scroll(pid, delta, window, cx)),
             on_thumb_drag_start: Rc::new(move |sy, so, mo, tp, window, cx| {
                 on_thumb_drag(pid, sy, so, mo, tp, window, cx);
+            }),
+            on_selection_start: Rc::new(move |start, window, cx| {
+                on_sel_start(pid, start, window, cx);
             }),
             on_close: Rc::new(move |window, cx| on_close(pid, window, cx)),
             on_reconnect: Rc::new(move |window, cx| on_reconnect(pid, window, cx)),

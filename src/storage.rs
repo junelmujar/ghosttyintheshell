@@ -1,5 +1,6 @@
-use crate::model::{Entry, UiPreferences};
+use crate::model::{Entry, EntryCategory, Folder, FolderId, UiPreferences};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -31,10 +32,30 @@ pub enum StorageError {
 pub struct AppConfig {
     #[serde(default = "default_schema_version")]
     pub schema_version: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub folders: Vec<Folder>,
     #[serde(default)]
     pub entries: Vec<Entry>,
     #[serde(default)]
     pub preferences: UiPreferences,
+}
+
+impl AppConfig {
+    /// Clears any `entry.folder_id` that references a missing folder or a folder in another category.
+    pub fn sanitize_folders(&mut self) {
+        let folder_cats: HashMap<&FolderId, EntryCategory> =
+            self.folders.iter().map(|f| (&f.id, f.category)).collect();
+        for entry in &mut self.entries {
+            if let Some(ref fid) = entry.folder_id {
+                let valid = folder_cats
+                    .get(fid)
+                    .is_some_and(|&cat| cat == entry.category());
+                if !valid {
+                    entry.folder_id = None;
+                }
+            }
+        }
+    }
 }
 
 const fn default_schema_version() -> u32 {
@@ -45,6 +66,7 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             schema_version: default_schema_version(),
+            folders: Vec::new(),
             entries: Vec::new(),
             preferences: UiPreferences::default(),
         }
@@ -82,10 +104,13 @@ impl ConfigStore {
             path: self.path.clone(),
             source,
         })?;
-        serde_json::from_str(&raw).map_err(|source| StorageError::Json {
-            path: self.path.clone(),
-            source,
-        })
+        let mut config: AppConfig =
+            serde_json::from_str(&raw).map_err(|source| StorageError::Json {
+                path: self.path.clone(),
+                source,
+            })?;
+        config.sanitize_folders();
+        Ok(config)
     }
 
     /// Atomically writes `config` to disk with `0700` directory and `0600` file permissions.
@@ -199,5 +224,57 @@ mod tests {
         assert_eq!(loaded, config);
 
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn sanitize_folders_clears_orphaned_and_cross_category_folder_ids() {
+        let mut cmd = Entry::new_command(
+            "cmd-1",
+            "Dev",
+            CommandConfig {
+                command: "echo hi".into(),
+                working_dir: None,
+                env: BTreeMap::new(),
+                restart_on_exit: false,
+            },
+        );
+        cmd.folder_id = Some("fld-ssh".into()); // wrong category
+
+        let mut ssh_valid = Entry::new_ssh(
+            "ssh-1",
+            "Prod",
+            SshConfig {
+                hosts: vec![SshHost::new(None, "prod.internal", 22)],
+                identity_file: None,
+                extra_options: String::new(),
+                default_layout: MultiHostLayout::Splits,
+                broadcast_on_start: false,
+            },
+        );
+        ssh_valid.folder_id = Some("fld-ssh".into());
+
+        let mut ssh_orphan = Entry::new_ssh(
+            "ssh-2",
+            "Staging",
+            SshConfig {
+                hosts: vec![SshHost::new(None, "staging.internal", 22)],
+                identity_file: None,
+                extra_options: String::new(),
+                default_layout: MultiHostLayout::Splits,
+                broadcast_on_start: false,
+            },
+        );
+        ssh_orphan.folder_id = Some("fld-missing".into());
+
+        let mut config = AppConfig {
+            folders: vec![Folder::new("fld-ssh", "Prod Fleet", EntryCategory::Ssh)],
+            entries: vec![cmd, ssh_valid, ssh_orphan],
+            ..AppConfig::default()
+        };
+        config.sanitize_folders();
+
+        assert_eq!(config.entries[0].folder_id, None);
+        assert_eq!(config.entries[1].folder_id.as_deref(), Some("fld-ssh"));
+        assert_eq!(config.entries[2].folder_id, None);
     }
 }

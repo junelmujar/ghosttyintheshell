@@ -1,15 +1,15 @@
 use crate::model::{
-    AwsCommandStep, AwsExecutionMode, AwsSessionConfig, CommandConfig, Entry, EntryId, EntryKind,
-    MultiHostLayout, SshConfig, SshHost, default_ssh_port, format_aws_preview,
-    format_command_preview, format_ssh_preview, generate_entry_id, parse_ssh_host_paste,
-    validate_aws_profile, validate_aws_region,
+    AwsCommandStep, AwsExecutionMode, AwsSessionConfig, CommandConfig, Entry, EntryCategory,
+    EntryId, EntryKind, Folder, FolderId, MultiHostLayout, SshConfig, SshHost, default_ssh_port,
+    format_aws_preview, format_command_preview, format_ssh_preview, generate_entry_id,
+    generate_folder_id, parse_ssh_host_paste, validate_aws_profile, validate_aws_region,
 };
 use crate::theme::Theme;
-use crate::ui::text_input::{TextInput, TextInputEvent};
+use crate::ui::text_input::{TextInput, TextInputEvent, next_tab_index};
 use gpui::{
-    AnyElement, Context, Entity, EventEmitter, FontWeight, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, ScrollDelta, ScrollHandle, ScrollWheelEvent, SharedString,
-    Subscription, Window, div, point, prelude::*, px,
+    AnyElement, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, KeyDownEvent,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ScrollDelta, ScrollHandle,
+    ScrollWheelEvent, SharedString, Subscription, Window, div, point, prelude::*, px,
 };
 use std::collections::BTreeMap;
 
@@ -22,7 +22,9 @@ pub enum EntryTypeTab {
 
 #[derive(Debug, Clone)]
 pub enum EntryModalEvent {
-    Saved(Entry),
+    Saved(Box<Entry>),
+    Duplicated(EntryId),
+    FolderCreated(Folder),
     Deleted(EntryId),
     Cancelled,
 }
@@ -70,6 +72,10 @@ struct AwsCommandRowInputs {
 pub struct EntryModal {
     editing_id: Option<EntryId>,
     original_name: Option<String>,
+    folder_id: Option<FolderId>,
+    available_folders: Vec<Folder>,
+    creating_folder: bool,
+    new_folder_name: Entity<TextInput>,
     last_run_epoch_secs: Option<u64>,
     entry_type: EntryTypeTab,
 
@@ -101,7 +107,14 @@ pub struct EntryModal {
     aws_default_layout: MultiHostLayout,
     aws_broadcast_on_start: bool,
 
-    // UI state
+    // Focus & UI state
+    modal_focus_handle: FocusHandle,
+    needs_initial_focus: bool,
+    restart_checkbox_focus: FocusHandle,
+    ssh_broadcast_focus: FocusHandle,
+    aws_broadcast_focus: FocusHandle,
+    cancel_btn_focus: FocusHandle,
+    save_btn_focus: FocusHandle,
     body_scroll: ScrollHandle,
     runs_scroll_x: f32,
     runs_scroll_y: f32,
@@ -111,25 +124,58 @@ pub struct EntryModal {
     _subscriptions: Vec<Subscription>,
 }
 
+enum TabTarget {
+    Input(Entity<TextInput>),
+    Control(FocusHandle),
+}
+
 impl EventEmitter<EntryModalEvent> for EntryModal {}
 
 impl EntryModal {
-    pub fn new_entry(cx: &mut Context<Self>) -> Self {
-        Self::build(None, cx)
+    pub fn new_entry(folders: Vec<Folder>, cx: &mut Context<Self>) -> Self {
+        Self::build(None, EntryCategory::Command, None, folders, cx)
     }
 
-    pub fn edit_entry(entry: &Entry, cx: &mut Context<Self>) -> Self {
-        Self::build(Some(entry), cx)
+    pub fn new_entry_in(
+        category: EntryCategory,
+        folder_id: Option<FolderId>,
+        folders: Vec<Folder>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::build(None, category, folder_id, folders, cx)
     }
 
-    fn build(existing: Option<&Entry>, cx: &mut Context<Self>) -> Self {
+    pub fn edit_entry(entry: &Entry, folders: Vec<Folder>, cx: &mut Context<Self>) -> Self {
+        Self::build(
+            Some(entry),
+            entry.category(),
+            entry.folder_id.clone(),
+            folders,
+            cx,
+        )
+    }
+
+    fn build(
+        existing: Option<&Entry>,
+        initial_category: EntryCategory,
+        initial_folder_id: Option<FolderId>,
+        available_folders: Vec<Folder>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let mut subscriptions = Vec::new();
 
         let editing_id = existing.map(|e| e.id.clone());
         let original_name = existing.map(|e| e.name.clone());
+        let folder_id = existing
+            .and_then(|e| e.folder_id.clone())
+            .or(initial_folder_id);
         let last_run_epoch_secs = existing.and_then(|e| e.last_run_epoch_secs);
 
-        let mut entry_type = EntryTypeTab::Command;
+        let mut entry_type = match initial_category {
+            EntryCategory::Command => EntryTypeTab::Command,
+            EntryCategory::Ssh => EntryTypeTab::Ssh,
+            EntryCategory::AwsSession => EntryTypeTab::AwsSession,
+        };
         let name_val = existing.map(|e| e.name.clone()).unwrap_or_default();
 
         // Command defaults
@@ -246,6 +292,7 @@ impl EntryModal {
                 .multiline(true)
                 .with_value(aws_setup_val)
         });
+        let new_folder_name = cx.new(|cx| TextInput::new("New folder name", cx));
 
         for field in [
             &name,
@@ -266,10 +313,26 @@ impl EntryModal {
                 }
             }));
         }
+        subscriptions.push(
+            cx.subscribe(&new_folder_name, |this, _, event, cx| match event {
+                TextInputEvent::Changed(_) => {
+                    this.validation_error = None;
+                    cx.notify();
+                }
+                TextInputEvent::Submitted => {
+                    this.confirm_inline_new_folder(cx);
+                }
+                TextInputEvent::Pasted(_) => {}
+            }),
+        );
 
         let mut modal = Self {
             editing_id,
             original_name,
+            folder_id,
+            available_folders,
+            creating_folder: false,
+            new_folder_name,
             last_run_epoch_secs,
             entry_type,
             name,
@@ -292,6 +355,13 @@ impl EntryModal {
             aws_execution_mode,
             aws_default_layout,
             aws_broadcast_on_start,
+            modal_focus_handle: cx.focus_handle(),
+            needs_initial_focus: true,
+            restart_checkbox_focus: cx.focus_handle(),
+            ssh_broadcast_focus: cx.focus_handle(),
+            aws_broadcast_focus: cx.focus_handle(),
+            cancel_btn_focus: cx.focus_handle(),
+            save_btn_focus: cx.focus_handle(),
             body_scroll: ScrollHandle::new(),
             runs_scroll_x: 0.0,
             runs_scroll_y: 0.0,
@@ -309,6 +379,186 @@ impl EntryModal {
         }
 
         modal
+    }
+
+    fn tab_targets(&self) -> Vec<TabTarget> {
+        tab_slot_order(
+            self.entry_type,
+            self.creating_folder,
+            self.host_rows.len(),
+            self.aws_command_rows.len(),
+            self.aws_execution_mode,
+        )
+        .into_iter()
+        .filter_map(|slot| match slot {
+            TabSlot::Name => Some(TabTarget::Input(self.name.clone())),
+            TabSlot::InlineNewFolder => Some(TabTarget::Input(self.new_folder_name.clone())),
+            TabSlot::Command => Some(TabTarget::Input(self.command.clone())),
+            TabSlot::WorkingDir => Some(TabTarget::Input(self.working_dir.clone())),
+            TabSlot::Environment => Some(TabTarget::Input(self.environment.clone())),
+            TabSlot::RestartCheckbox => {
+                Some(TabTarget::Control(self.restart_checkbox_focus.clone()))
+            }
+            TabSlot::SshUser(idx) => self
+                .host_rows
+                .get(idx)
+                .map(|r| TabTarget::Input(r.user.clone())),
+            TabSlot::SshHost(idx) => self
+                .host_rows
+                .get(idx)
+                .map(|r| TabTarget::Input(r.host.clone())),
+            TabSlot::SshPort(idx) => self
+                .host_rows
+                .get(idx)
+                .map(|r| TabTarget::Input(r.port.clone())),
+            TabSlot::SshIdentityFile => Some(TabTarget::Input(self.identity_file.clone())),
+            TabSlot::SshExtraOptions => Some(TabTarget::Input(self.extra_options.clone())),
+            TabSlot::SshBroadcastCheckbox => {
+                Some(TabTarget::Control(self.ssh_broadcast_focus.clone()))
+            }
+            TabSlot::AwsProfile => Some(TabTarget::Input(self.aws_profile.clone())),
+            TabSlot::AwsRegion => Some(TabTarget::Input(self.aws_region.clone())),
+            TabSlot::AwsWorkingDir => Some(TabTarget::Input(self.aws_working_dir.clone())),
+            TabSlot::AwsSetupCommands => Some(TabTarget::Input(self.aws_setup_commands.clone())),
+            TabSlot::AwsCmdLabel(idx) => self
+                .aws_command_rows
+                .get(idx)
+                .map(|r| TabTarget::Input(r.label.clone())),
+            TabSlot::AwsCmdCommand(idx) => self
+                .aws_command_rows
+                .get(idx)
+                .map(|r| TabTarget::Input(r.command.clone())),
+            TabSlot::AwsBroadcastCheckbox => {
+                Some(TabTarget::Control(self.aws_broadcast_focus.clone()))
+            }
+            TabSlot::CancelBtn => Some(TabTarget::Control(self.cancel_btn_focus.clone())),
+            TabSlot::SaveBtn => Some(TabTarget::Control(self.save_btn_focus.clone())),
+        })
+        .collect()
+    }
+
+    fn scroll_input_into_view(
+        &self,
+        input: &Entity<TextInput>,
+        window: &mut Window,
+        cx: &gpui::App,
+    ) {
+        let max_y = f32::from(self.body_scroll.max_offset().height);
+        if max_y <= 0.5 {
+            return;
+        }
+        let Some(input_bounds) = input.read(cx).last_bounds() else {
+            return;
+        };
+        let vp = self.body_scroll.bounds();
+        let vp_top = f32::from(vp.origin.y);
+        let vp_bottom = vp_top + f32::from(vp.size.height);
+        let in_top = f32::from(input_bounds.origin.y);
+        let in_bottom = in_top + f32::from(input_bounds.size.height);
+        let cur_y = (-f32::from(self.body_scroll.offset().y)).clamp(0.0, max_y);
+        let pad = 16.0;
+
+        let next_y = if in_top < vp_top + pad {
+            (cur_y - (vp_top + pad - in_top)).clamp(0.0, max_y)
+        } else if in_bottom > vp_bottom - pad {
+            (cur_y + (in_bottom - (vp_bottom - pad))).clamp(0.0, max_y)
+        } else {
+            cur_y
+        };
+        if (next_y - cur_y).abs() > 0.5 {
+            self.body_scroll.set_offset(point(px(0.0), px(-next_y)));
+            window.refresh();
+        }
+    }
+
+    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let ks = &event.keystroke;
+        if ks.modifiers.control || ks.modifiers.platform {
+            return;
+        }
+        if ks.key == "tab" {
+            let targets = self.tab_targets();
+            let current = targets.iter().position(|target| match target {
+                TabTarget::Input(ent) => ent.read(cx).focus_handle(cx).is_focused(window),
+                TabTarget::Control(handle) => handle.is_focused(window),
+            });
+            if let Some(next_idx) = next_tab_index(current, targets.len(), ks.modifiers.shift) {
+                match &targets[next_idx] {
+                    TabTarget::Input(ent) => {
+                        ent.update(cx, |input, cx| input.focus_and_reveal(window, cx));
+                        self.scroll_input_into_view(ent, window, cx);
+                    }
+                    TabTarget::Control(handle) => {
+                        window.focus(handle);
+                    }
+                }
+                cx.notify();
+            }
+            cx.stop_propagation();
+            return;
+        }
+        if ks.key == "space" || ks.key == "enter" {
+            if self.restart_checkbox_focus.is_focused(window) {
+                self.restart_on_exit = !self.restart_on_exit;
+                cx.notify();
+                cx.stop_propagation();
+            } else if self.ssh_broadcast_focus.is_focused(window) {
+                self.broadcast_on_start = !self.broadcast_on_start;
+                cx.notify();
+                cx.stop_propagation();
+            } else if self.aws_broadcast_focus.is_focused(window) {
+                self.aws_broadcast_on_start = !self.aws_broadcast_on_start;
+                cx.notify();
+                cx.stop_propagation();
+            } else if self.cancel_btn_focus.is_focused(window) {
+                cx.emit(EntryModalEvent::Cancelled);
+                cx.stop_propagation();
+            } else if self.save_btn_focus.is_focused(window) {
+                self.submit(cx);
+                cx.stop_propagation();
+            }
+        }
+    }
+
+    fn active_category(&self) -> EntryCategory {
+        match self.entry_type {
+            EntryTypeTab::Command => EntryCategory::Command,
+            EntryTypeTab::Ssh => EntryCategory::Ssh,
+            EntryTypeTab::AwsSession => EntryCategory::AwsSession,
+        }
+    }
+
+    fn set_entry_type(&mut self, next: EntryTypeTab, cx: &mut Context<Self>) {
+        if self.entry_type != next {
+            self.entry_type = next;
+            self.folder_id = None;
+            self.creating_folder = false;
+        }
+        self.validation_error = None;
+        cx.notify();
+    }
+
+    fn confirm_inline_new_folder(&mut self, cx: &mut Context<Self>) {
+        let name = self.new_folder_name.read(cx).value().trim().to_string();
+        if name.is_empty() {
+            self.validation_error = Some("Folder name cannot be empty.".to_string());
+            cx.notify();
+            return;
+        }
+        let folder = Folder {
+            id: generate_folder_id(),
+            name,
+            category: self.active_category(),
+            collapsed: false,
+        };
+        self.folder_id = Some(folder.id.clone());
+        self.available_folders.push(folder.clone());
+        self.creating_folder = false;
+        self.new_folder_name
+            .update(cx, |input, cx| input.set_value(String::new(), cx));
+        self.validation_error = None;
+        cx.emit(EntryModalEvent::FolderCreated(folder));
+        cx.notify();
     }
 
     fn push_host_row(&mut self, host: SshHost, cx: &mut Context<Self>) {
@@ -611,12 +861,13 @@ impl EntryModal {
             generate_entry_id(prefix)
         });
 
-        cx.emit(EntryModalEvent::Saved(Entry {
+        cx.emit(EntryModalEvent::Saved(Box::new(Entry {
             id,
             name,
             kind,
+            folder_id: self.folder_id.clone(),
             last_run_epoch_secs: self.last_run_epoch_secs,
-        }));
+        })));
     }
 
     pub fn render_with_theme(
@@ -625,6 +876,11 @@ impl EntryModal {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        if self.needs_initial_focus {
+            self.needs_initial_focus = false;
+            self.name
+                .update(cx, |input, cx| input.focus_and_reveal(window, cx));
+        }
         let title = match &self.original_name {
             Some(name) => format!("Edit \"{name}\""),
             None => "New entry".to_string(),
@@ -731,22 +987,48 @@ impl EntryModal {
                     .into_any_element()
             } else {
                 div()
-                    .id("modal-delete-btn")
-                    .px(px(8.0))
-                    .py(px(6.0))
-                    .rounded(px(6.0))
-                    .text_xs()
-                    .text_color(theme.danger_red)
-                    .cursor_pointer()
-                    .hover(|s| s.bg(theme.danger_red_bg))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            this.confirming_delete = true;
-                            cx.notify();
-                        }),
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .id("modal-delete-btn")
+                            .px(px(8.0))
+                            .py(px(6.0))
+                            .rounded(px(6.0))
+                            .text_xs()
+                            .text_color(theme.danger_red)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme.danger_red_bg))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.confirming_delete = true;
+                                    cx.notify();
+                                }),
+                            )
+                            .child("Delete"),
                     )
-                    .child("Delete")
+                    .child(
+                        div()
+                            .id("modal-duplicate-btn")
+                            .px(px(8.0))
+                            .py(px(6.0))
+                            .rounded(px(6.0))
+                            .text_xs()
+                            .text_color(theme.text_secondary)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme.bg_surface_hover).text_color(theme.text_primary))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    if let Some(id) = this.editing_id.clone() {
+                                        cx.emit(EntryModalEvent::Duplicated(id));
+                                    }
+                                }),
+                            )
+                            .child("⧉ Duplicate"),
+                    )
                     .into_any_element()
             }
         } else {
@@ -759,6 +1041,8 @@ impl EntryModal {
 
         div()
             .id("entry-modal-backdrop")
+            .track_focus(&self.modal_focus_handle)
+            .on_key_down(cx.listener(Self::on_key_down))
             .absolute()
             .inset_0()
             .flex()
@@ -951,9 +1235,10 @@ impl EntryModal {
                                                     .on_mouse_down(
                                                         MouseButton::Left,
                                                         cx.listener(|this, _, _, cx| {
-                                                            this.entry_type = EntryTypeTab::Command;
-                                                            this.validation_error = None;
-                                                            cx.notify();
+                                                            this.set_entry_type(
+                                                                EntryTypeTab::Command,
+                                                                cx,
+                                                            );
                                                         }),
                                                     )
                                                     .child(">_ Command"),
@@ -981,9 +1266,10 @@ impl EntryModal {
                                                     .on_mouse_down(
                                                         MouseButton::Left,
                                                         cx.listener(|this, _, _, cx| {
-                                                            this.entry_type = EntryTypeTab::Ssh;
-                                                            this.validation_error = None;
-                                                            cx.notify();
+                                                            this.set_entry_type(
+                                                                EntryTypeTab::Ssh,
+                                                                cx,
+                                                            );
                                                         }),
                                                     )
                                                     .child("▤ SSH"),
@@ -1011,10 +1297,10 @@ impl EntryModal {
                                                     .on_mouse_down(
                                                         MouseButton::Left,
                                                         cx.listener(|this, _, _, cx| {
-                                                            this.entry_type =
-                                                                EntryTypeTab::AwsSession;
-                                                            this.validation_error = None;
-                                                            cx.notify();
+                                                            this.set_entry_type(
+                                                                EntryTypeTab::AwsSession,
+                                                                cx,
+                                                            );
                                                         }),
                                                     )
                                                     .child("☁ AWS"),
@@ -1023,6 +1309,8 @@ impl EntryModal {
                                     ))
                                     // Name
                                     .child(field_group("Name", theme, name_el))
+                                    // Folder picker (scoped to active category)
+                                    .child(self.render_folder_picker(theme, window, cx))
                                     // Type-specific fields
                                     .child(body_fields)
                                     // RUNS preview box with deterministic horizontal & vertical scrollbars
@@ -1449,12 +1737,19 @@ impl EntryModal {
                                     .child(
                                         div()
                                             .id("modal-cancel-btn")
+                                            .track_focus(&self.cancel_btn_focus)
                                             .px(px(14.0))
                                             .py(px(7.0))
                                             .rounded(px(6.0))
                                             .bg(theme.bg_surface)
                                             .border_1()
-                                            .border_color(theme.border_subtle)
+                                            .border_color(
+                                                if self.cancel_btn_focus.is_focused(window) {
+                                                    theme.accent_green_border
+                                                } else {
+                                                    theme.border_subtle
+                                                },
+                                            )
                                             .text_xs()
                                             .text_color(theme.text_primary)
                                             .cursor_pointer()
@@ -1470,10 +1765,19 @@ impl EntryModal {
                                     .child(
                                         div()
                                             .id("modal-save-btn")
+                                            .track_focus(&self.save_btn_focus)
                                             .px(px(14.0))
                                             .py(px(7.0))
                                             .rounded(px(6.0))
                                             .bg(theme.accent_green)
+                                            .border_1()
+                                            .border_color(
+                                                if self.save_btn_focus.is_focused(window) {
+                                                    theme.text_primary
+                                                } else {
+                                                    theme.accent_green
+                                                },
+                                            )
                                             .text_color(theme.text_on_accent)
                                             .text_xs()
                                             .font_weight(FontWeight::SEMIBOLD)
@@ -1495,6 +1799,172 @@ impl EntryModal {
                     ),
             )
             .into_any_element()
+    }
+
+    fn render_folder_picker(
+        &mut self,
+        theme: Theme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let active_cat = self.active_category();
+        let cat_folders: Vec<(FolderId, String)> = self
+            .available_folders
+            .iter()
+            .filter(|f| f.category == active_cat)
+            .map(|f| (f.id.clone(), f.name.clone()))
+            .collect();
+
+        let mut pills = div().flex().flex_wrap().items_center().gap(px(6.0)).child(
+            div()
+                .id("modal-folder-none")
+                .px(px(10.0))
+                .py(px(4.0))
+                .rounded(px(6.0))
+                .border_1()
+                .text_xs()
+                .cursor_pointer()
+                .when(self.folder_id.is_none(), |el| {
+                    el.bg(theme.bg_surface_active)
+                        .border_color(theme.border_strong)
+                        .text_color(theme.text_primary)
+                        .font_weight(FontWeight::MEDIUM)
+                })
+                .when(self.folder_id.is_some(), |el| {
+                    el.bg(theme.bg_surface)
+                        .border_color(theme.border_subtle)
+                        .text_color(theme.text_secondary)
+                        .hover(|s| s.bg(theme.bg_surface_hover))
+                })
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.folder_id = None;
+                        cx.notify();
+                    }),
+                )
+                .child("None"),
+        );
+
+        for (fid, fname) in cat_folders {
+            let selected = self.folder_id.as_deref() == Some(fid.as_str());
+            let fid_click = fid.clone();
+            pills = pills.child(
+                div()
+                    .id(SharedString::from(format!("modal-folder-{fid}")))
+                    .px(px(10.0))
+                    .py(px(4.0))
+                    .rounded(px(6.0))
+                    .border_1()
+                    .text_xs()
+                    .cursor_pointer()
+                    .when(selected, |el| {
+                        el.bg(theme.bg_surface_active)
+                            .border_color(theme.border_strong)
+                            .text_color(theme.text_primary)
+                            .font_weight(FontWeight::MEDIUM)
+                    })
+                    .when(!selected, |el| {
+                        el.bg(theme.bg_surface)
+                            .border_color(theme.border_subtle)
+                            .text_color(theme.text_secondary)
+                            .hover(|s| s.bg(theme.bg_surface_hover))
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.folder_id = Some(fid_click.clone());
+                            cx.notify();
+                        }),
+                    )
+                    .child(format!("◫ {fname}")),
+            );
+        }
+
+        pills = pills.child(
+            div()
+                .id("modal-folder-new-btn")
+                .px(px(9.0))
+                .py(px(4.0))
+                .rounded(px(6.0))
+                .border_1()
+                .border_color(theme.border_subtle)
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.accent_green)
+                .cursor_pointer()
+                .hover(|s| s.bg(theme.bg_surface_hover))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, window, cx| {
+                        this.creating_folder = true;
+                        let handle = this.new_folder_name.read(cx).focus_handle(cx);
+                        window.focus(&handle);
+                        cx.notify();
+                    }),
+                )
+                .child("+ New folder"),
+        );
+
+        let mut body = div().flex().flex_col().gap(px(6.0)).child(pills);
+        if self.creating_folder {
+            let input_el = self.new_folder_name.update(cx, |i, cx| {
+                i.render_with_theme(theme, window, cx).into_any_element()
+            });
+            body = body.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(div().flex_1().min_w(px(0.0)).child(input_el))
+                    .child(
+                        div()
+                            .id("modal-inline-folder-add")
+                            .px(px(10.0))
+                            .py(px(6.0))
+                            .rounded(px(6.0))
+                            .bg(theme.accent_green)
+                            .text_color(theme.text_on_accent)
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .cursor_pointer()
+                            .hover(|s| s.opacity(0.9))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.confirm_inline_new_folder(cx);
+                                }),
+                            )
+                            .child("Add"),
+                    )
+                    .child(
+                        div()
+                            .id("modal-inline-folder-cancel")
+                            .px(px(8.0))
+                            .py(px(6.0))
+                            .rounded(px(6.0))
+                            .bg(theme.bg_surface)
+                            .border_1()
+                            .border_color(theme.border_subtle)
+                            .text_xs()
+                            .text_color(theme.text_secondary)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme.bg_surface_hover))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.creating_folder = false;
+                                    this.new_folder_name
+                                        .update(cx, |i, cx| i.set_value(String::new(), cx));
+                                    cx.notify();
+                                }),
+                            )
+                            .child("Cancel"),
+                    ),
+            );
+        }
+
+        field_group("Folder", theme, body.into_any_element())
     }
 
     fn render_command_fields(
@@ -1524,6 +1994,8 @@ impl EntryModal {
                 "modal-restart-checkbox",
                 "Restart automatically when the process exits",
                 self.restart_on_exit,
+                &self.restart_checkbox_focus,
+                self.restart_checkbox_focus.is_focused(window),
                 theme,
                 cx.listener(|this, _, _, cx| {
                     this.restart_on_exit = !this.restart_on_exit;
@@ -1730,6 +2202,8 @@ impl EntryModal {
                     "modal-broadcast-checkbox",
                     "Send keystrokes to every host at once",
                     self.broadcast_on_start,
+                    &self.ssh_broadcast_focus,
+                    self.ssh_broadcast_focus.is_focused(window),
                     theme,
                     cx.listener(|this, _, _, cx| {
                         this.broadcast_on_start = !this.broadcast_on_start;
@@ -2091,6 +2565,8 @@ impl EntryModal {
                     "modal-aws-broadcast-checkbox",
                     "Send keystrokes to every pane at once",
                     self.aws_broadcast_on_start,
+                    &self.aws_broadcast_focus,
+                    self.aws_broadcast_focus.is_focused(window),
                     theme,
                     cx.listener(|this, _, _, cx| {
                         this.aws_broadcast_on_start = !this.aws_broadcast_on_start;
@@ -2124,14 +2600,27 @@ fn render_checkbox(
     id: &'static str,
     label: &'static str,
     checked: bool,
+    focus_handle: &FocusHandle,
+    is_focused: bool,
     theme: Theme,
     on_click: impl Fn(&gpui::MouseDownEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> AnyElement {
     div()
         .id(id)
+        .track_focus(focus_handle)
         .flex()
         .items_center()
         .gap(px(8.0))
+        .px(px(4.0))
+        .py(px(2.0))
+        .mx(px(-4.0))
+        .rounded(px(6.0))
+        .border_1()
+        .border_color(if is_focused {
+            theme.accent_green_border
+        } else {
+            gpui::rgba(0x00000000)
+        })
         .cursor_pointer()
         .on_mouse_down(MouseButton::Left, on_click)
         .child(
@@ -2152,7 +2641,11 @@ fn render_checkbox(
                         .child("✓")
                 })
                 .when(!checked, |el| {
-                    el.bg(theme.bg_input).border_color(theme.border_strong)
+                    el.bg(theme.bg_input).border_color(if is_focused {
+                        theme.accent_green_border
+                    } else {
+                        theme.border_strong
+                    })
                 }),
         )
         .child(
@@ -2163,4 +2656,190 @@ fn render_checkbox(
                 .child(label),
         )
         .into_any_element()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TabSlot {
+    Name,
+    InlineNewFolder,
+    Command,
+    WorkingDir,
+    Environment,
+    RestartCheckbox,
+    SshUser(usize),
+    SshHost(usize),
+    SshPort(usize),
+    SshIdentityFile,
+    SshExtraOptions,
+    SshBroadcastCheckbox,
+    AwsProfile,
+    AwsRegion,
+    AwsWorkingDir,
+    AwsSetupCommands,
+    AwsCmdLabel(usize),
+    AwsCmdCommand(usize),
+    AwsBroadcastCheckbox,
+    CancelBtn,
+    SaveBtn,
+}
+
+fn tab_slot_order(
+    entry_type: EntryTypeTab,
+    creating_folder: bool,
+    ssh_host_count: usize,
+    aws_command_count: usize,
+    aws_mode: AwsExecutionMode,
+) -> Vec<TabSlot> {
+    let mut slots = vec![TabSlot::Name];
+    if creating_folder {
+        slots.push(TabSlot::InlineNewFolder);
+    }
+    match entry_type {
+        EntryTypeTab::Command => {
+            slots.extend([
+                TabSlot::Command,
+                TabSlot::WorkingDir,
+                TabSlot::Environment,
+                TabSlot::RestartCheckbox,
+            ]);
+        }
+        EntryTypeTab::Ssh => {
+            for idx in 0..ssh_host_count {
+                slots.push(TabSlot::SshUser(idx));
+                slots.push(TabSlot::SshHost(idx));
+                slots.push(TabSlot::SshPort(idx));
+            }
+            slots.push(TabSlot::SshIdentityFile);
+            slots.push(TabSlot::SshExtraOptions);
+            if ssh_host_count > 1 {
+                slots.push(TabSlot::SshBroadcastCheckbox);
+            }
+        }
+        EntryTypeTab::AwsSession => {
+            slots.extend([
+                TabSlot::AwsProfile,
+                TabSlot::AwsRegion,
+                TabSlot::AwsWorkingDir,
+                TabSlot::AwsSetupCommands,
+            ]);
+            for idx in 0..aws_command_count {
+                slots.push(TabSlot::AwsCmdLabel(idx));
+                slots.push(TabSlot::AwsCmdCommand(idx));
+            }
+            if aws_mode == AwsExecutionMode::Parallel && aws_command_count > 1 {
+                slots.push(TabSlot::AwsBroadcastCheckbox);
+            }
+        }
+    }
+    slots.push(TabSlot::CancelBtn);
+    slots.push(TabSlot::SaveBtn);
+    slots
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tab_order_command_includes_inline_folder_when_active() {
+        let base = tab_slot_order(
+            EntryTypeTab::Command,
+            false,
+            1,
+            1,
+            AwsExecutionMode::Sequential,
+        );
+        assert_eq!(
+            base,
+            vec![
+                TabSlot::Name,
+                TabSlot::Command,
+                TabSlot::WorkingDir,
+                TabSlot::Environment,
+                TabSlot::RestartCheckbox,
+                TabSlot::CancelBtn,
+                TabSlot::SaveBtn,
+            ]
+        );
+
+        let with_folder = tab_slot_order(
+            EntryTypeTab::Command,
+            true,
+            1,
+            1,
+            AwsExecutionMode::Sequential,
+        );
+        assert_eq!(with_folder[0], TabSlot::Name);
+        assert_eq!(with_folder[1], TabSlot::InlineNewFolder);
+        assert_eq!(with_folder[2], TabSlot::Command);
+    }
+
+    #[test]
+    fn tab_order_ssh_adapts_to_single_and_multi_host_rows() {
+        let single = tab_slot_order(EntryTypeTab::Ssh, false, 1, 1, AwsExecutionMode::Sequential);
+        assert_eq!(
+            single,
+            vec![
+                TabSlot::Name,
+                TabSlot::SshUser(0),
+                TabSlot::SshHost(0),
+                TabSlot::SshPort(0),
+                TabSlot::SshIdentityFile,
+                TabSlot::SshExtraOptions,
+                TabSlot::CancelBtn,
+                TabSlot::SaveBtn,
+            ]
+        );
+
+        let multi = tab_slot_order(EntryTypeTab::Ssh, false, 2, 1, AwsExecutionMode::Sequential);
+        assert_eq!(
+            multi,
+            vec![
+                TabSlot::Name,
+                TabSlot::SshUser(0),
+                TabSlot::SshHost(0),
+                TabSlot::SshPort(0),
+                TabSlot::SshUser(1),
+                TabSlot::SshHost(1),
+                TabSlot::SshPort(1),
+                TabSlot::SshIdentityFile,
+                TabSlot::SshExtraOptions,
+                TabSlot::SshBroadcastCheckbox,
+                TabSlot::CancelBtn,
+                TabSlot::SaveBtn,
+            ]
+        );
+    }
+
+    #[test]
+    fn tab_order_aws_adapts_to_sequential_and_parallel_modes() {
+        let seq = tab_slot_order(
+            EntryTypeTab::AwsSession,
+            false,
+            1,
+            2,
+            AwsExecutionMode::Sequential,
+        );
+        assert!(!seq.contains(&TabSlot::AwsBroadcastCheckbox));
+        assert_eq!(seq[5], TabSlot::AwsCmdLabel(0));
+        assert_eq!(seq[6], TabSlot::AwsCmdCommand(0));
+        assert_eq!(seq[7], TabSlot::AwsCmdLabel(1));
+        assert_eq!(seq[8], TabSlot::AwsCmdCommand(1));
+
+        let par = tab_slot_order(
+            EntryTypeTab::AwsSession,
+            false,
+            1,
+            2,
+            AwsExecutionMode::Parallel,
+        );
+        assert_eq!(par[par.len() - 3], TabSlot::AwsBroadcastCheckbox);
+        assert_eq!(par[par.len() - 2], TabSlot::CancelBtn);
+        assert_eq!(par[par.len() - 1], TabSlot::SaveBtn);
+
+        // Verify full forward and reverse wrap-around via next_tab_index
+        let len = par.len();
+        assert_eq!(next_tab_index(Some(len - 1), len, false), Some(0));
+        assert_eq!(next_tab_index(Some(0), len, true), Some(len - 1));
+    }
 }

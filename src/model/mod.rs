@@ -8,7 +8,7 @@ pub use command_builder::{
     validate_aws_profile, validate_aws_region,
 };
 pub use entry::{
-    AwsCommandStep, AwsExecutionMode, AwsSessionConfig, CommandConfig, Entry, EntryId, EntryKind,
-    MultiHostLayout, SshConfig, SshHost, ThemePreference, UiPreferences, default_ssh_port,
-    generate_entry_id,
+    AwsCommandStep, AwsExecutionMode, AwsSessionConfig, CommandConfig, Entry, EntryCategory,
+    EntryId, EntryKind, Folder, FolderId, MultiHostLayout, SshConfig, SshHost, ThemePreference,
+    UiPreferences, default_ssh_port, generate_entry_id, generate_folder_id, next_duplicate_name,
 };

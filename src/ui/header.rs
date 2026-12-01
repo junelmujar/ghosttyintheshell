@@ -29,6 +29,7 @@ pub struct HeaderCallbacks {
     pub on_set_layout: HeaderLayoutAction,
     pub on_toggle_broadcast: HeaderAction,
     pub on_restart: HeaderAction,
+    pub on_duplicate: HeaderAction,
     pub on_edit: HeaderAction,
     pub on_start_stop: HeaderAction,
     pub on_toggle_theme: HeaderAction,
@@ -39,6 +40,7 @@ pub fn render_header(props: HeaderProps<'_>, theme: Theme, cb: HeaderCallbacks) 
     let on_set_layout = std::rc::Rc::new(cb.on_set_layout);
     let on_toggle_broadcast = cb.on_toggle_broadcast;
     let on_restart = cb.on_restart;
+    let on_duplicate = cb.on_duplicate;
     let on_edit = cb.on_edit;
     let on_start_stop = cb.on_start_stop;
     let on_toggle_theme = cb.on_toggle_theme;
@@ -262,6 +264,25 @@ pub fn render_header(props: HeaderProps<'_>, theme: Theme, cb: HeaderCallbacks) 
                     .child("↻"),
             );
         }
+
+        // Duplicate icon button
+        right_group = right_group.child(
+            div()
+                .id("header-duplicate-btn")
+                .flex()
+                .items_center()
+                .justify_center()
+                .w(px(28.0))
+                .h(px(28.0))
+                .rounded(px(6.0))
+                .text_color(theme.text_secondary)
+                .cursor_pointer()
+                .hover(|s| s.bg(theme.bg_surface_hover).text_color(theme.text_primary))
+                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                    on_duplicate(window, cx);
+                })
+                .child("⧉"),
+        );
 
         // Edit icon button
         right_group = right_group.child(

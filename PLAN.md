@@ -209,3 +209,67 @@ Protect the entire Shellbay configuration file at rest—including hostnames, co
 ### Phase K4: Security Verification & Release Bundle
 - Add integration tests verifying `config.json` migration, `0600` permissions, zero plaintext leakage of hostnames/commands/env vars in `config.enc`, and fail-safe behavior when the key is unavailable.
 - Pass `cargo fmt --check`, `cargo clippy --offline --all-targets -- -D warnings`, `cargo test --offline`, and `./scripts/bundle.sh`.
+
+---
+
+## Feature Plan: Per-Category Folders & Entry Duplication
+
+### Design Summary
+Organize entries inside each top-level sidebar category (**Commands**, **SSH Connections**, **AWS Sessions**) using collapsible single-level folders, and make duplicating an entry within its category and folder fast and discoverable.
+
+### Phase F1: Data Model & Backward-Compatible Persistence
+- **Folder types (`src/model/entry.rs`):** Add `EntryCategory` (`Command` | `Ssh` | `AwsSession`), `FolderId = String`, `Folder { id, name, category, collapsed }`, `generate_folder_id()`, and `Entry::category()`.
+- **Entry folder reference (`src/model/entry.rs`):** Add `#[serde(default, skip_serializing_if = "Option::is_none")] pub folder_id: Option<FolderId>` to `Entry` so existing configs load without migration.
+- **Config persistence (`src/storage.rs`):** Add `#[serde(default, skip_serializing_if = "Vec::is_empty")] pub folders: Vec<Folder>` to `AppConfig` and a `sanitize_folders()` load helper that clears orphaned or cross-category `folder_id` values.
+- **Smart duplicate naming (`src/model/entry.rs`):** Add `next_duplicate_name(base_name, existing_names)` to generate non-colliding names (`Name copy`, `Name copy 2`, …).
+- **Unit tests:** Cover folder/entry serde roundtrip, legacy config backward compatibility, category-mismatch sanitization, and duplicate name generation.
+
+### Phase F2: Sidebar Folder Tree & Folder Management
+- **Category header controls (`src/ui/sidebar.rs`):** Add a subtle `+` new-folder button on hover next to each category count (`COMMANDS`, `SSH CONNECTIONS`, `AWS SESSIONS`).
+- **Collapsible folder rows (`src/ui/sidebar.rs`):** Render each category's folders above ungrouped entries with a `▸`/`▾` chevron, folder icon, name, entry count, and an aggregate green/amber status dot when any child entry is running or connecting, with indented child rows underneath.
+- **Filter behavior (`src/ui/sidebar.rs`):** Match both entry fields and folder names, auto-expand folders containing matches, and hide empty non-matching folders while filtering.
+- **Folder context menu (`src/ui/shell.rs`):** Right-clicking a folder provides `New entry here`, `Rename...`, `Expand / Collapse`, and `Delete folder` (deletes only the folder and moves its entries back to the category root).
+
+### Phase F3: Entry Assignment & Category-Scoped Duplication
+- **Folder picker in modal (`src/ui/entry_modal.rs`):** Add a `Folder` selector scoped to the active `Type` tab (`None` + existing folders in that category + quick inline `+ New folder`). Switching `Type` resets `folder_id` to `None`.
+- **Move between folders (`src/ui/shell.rs`):** Add a `Move to folder` section in the entry right-click context menu listing folders in the entry's category plus `Top level (no folder)`.
+- **Enhanced duplication (`src/ui/shell.rs`, `src/ui/header.rs`, `src/ui/entry_modal.rs`):**
+  - Update `duplicate_entry()` to preserve the entry's category and `folder_id`, insert the clone immediately after the original entry, use `next_duplicate_name()`, and expand the target folder if collapsed.
+  - Expose Duplicate via the sidebar right-click context menu (`⧉ Duplicate`), a `Duplicate` action in the Edit modal footer (or header), and the `⌘D` keyboard shortcut for the selected entry.
+
+### Phase F4: Verification & Polish
+- Verify folder indentation, chevrons, context menus, and rename controls across Dark theme, Light theme, and the narrow slide-over drawer.
+- Pass `cargo fmt --check`, `cargo clippy --offline --all-targets -- -D warnings`, `cargo test --offline`, and `cargo build --offline`.
+
+---
+
+## Feature Plan: Form Tab Navigation (`Tab` / `Shift+Tab`)
+
+### Design Summary
+Support standard macOS keyboard navigation (`Tab` forward, `Shift+Tab` backward, `Space`/`Enter` activation) across all modal forms in Shellbay—`EntryModal` (**Command**, **SSH**, and **AWS Session** tabs, including dynamic host/command rows and inline folder creation) and the **New / Rename Folder** modal—while keeping `Ctrl+Tab` reserved for terminal pane focus cycling.
+
+### Phase T1: `TextInput` Focus & Tab Bubbling (`src/ui/text_input.rs`)
+- **Clean Tab bubbling:** Ensure `TextInput::on_key_down` ignores `"tab"` (when `platform` and `control` are not held) without inserting a character or calling `cx.stop_propagation()`, allowing the enclosing modal form to handle `Tab` / `Shift+Tab` uniformly across both text inputs and non-text controls.
+- **Focus reveal:** Add a small helper on `TextInput` (e.g., `focus_and_reveal(&mut self, window: &mut Window, cx: &mut Context<Self>)`) that focuses the input's `FocusHandle` and marks `scroll_cursor_into_view` so the caret is immediately visible on keyboard focus.
+- **Tab-index helper & tests:** Add a pure `next_tab_index(current: Option<usize>, len: usize, reverse: bool) -> Option<usize>` helper with unit tests covering forward wrap-around, reverse wrap-around, unfocused initial entry, and empty lists.
+
+### Phase T2: Dynamic Tab Order & Modal Key Handling (`src/ui/entry_modal.rs`)
+- **Initial focus on open:** Track a `modal_focus_handle: FocusHandle` on `EntryModal` and auto-focus the `Name` field whenever `EntryModal` opens (`open_new_modal`, `open_new_entry_in`, `open_edit_modal`).
+- **Category-aware `tab_order()`:** Build an ordered `Vec<FocusHandle>` matching the visible form controls top-to-bottom, left-to-right:
+  - **Shared header:** `Name`, plus inline `New folder name` when `creating_folder` is active.
+  - **Command tab:** `Command` → `Working directory` → `Environment` → `Restart on exit` checkbox.
+  - **SSH tab:** Each host row (`user` → `host` → `port`) in order → `Identity file` → `Extra ssh options` → (when multi-host) `Broadcast on start` checkbox.
+  - **AWS Session tab:** `AWS Profile` → `Region` → `Working directory` → `Pre-flight setup commands` → each command row (`label` → `command`) in order → (when parallel multi-pane) `Broadcast on start` checkbox.
+  - **Footer:** `Cancel` → `Add entry` / `Save changes`.
+- **Modal `on_key_down`:** Handle `Tab` / `Shift+Tab` on the modal container to move focus to the next/previous handle in `tab_order()` with wrap-around, and stop propagation so keys never leak to underlying terminals.
+- **Auto-scroll into view:** When tabbing to a control inside `modal-body-scroll`, adjust `body_scroll` if needed so the newly focused field stays visible above the footer.
+
+### Phase T3: Focusable Checkboxes, Buttons & Folder Modal (`src/ui/entry_modal.rs`, `src/ui/shell.rs`)
+- **Focusable non-text controls:** Give checkboxes (`Restart on exit`, `Broadcast on start`) and modal footer buttons (`Cancel`, `Add entry` / `Save changes`) dedicated `FocusHandle`s with clear Dark/Light theme focus rings (`theme.accent_green_border`) and `Space` / `Enter` activation.
+- **Create / Rename Folder modal (`src/ui/shell.rs`):** Add `FocusHandle`s for `Cancel` and `Create folder` / `Save` buttons alongside the folder name `TextInput`, wiring `Tab` / `Shift+Tab` cycling and `Enter` / `Space` activation on focused buttons.
+- **Shortcut isolation:** Confirm `Ctrl+Tab` / `Ctrl+Shift+Tab` continues cycling terminal panes when no modal is open, and is blocked while `EntryModal` or `FolderModal` is open.
+
+### Phase T4: Verification & Polish
+- Add unit tests for tab-order traversal across Command, single-host SSH, multi-host SSH, Sequential AWS, Parallel AWS, and inline folder creation states.
+- Verify focus ring contrast in both Dark and Light themes and confirm `Tab` / `Shift+Tab` works smoothly after adding or removing dynamic SSH host or AWS command rows.
+- Pass `cargo fmt --check`, `cargo clippy --offline --all-targets -- -D warnings`, `cargo test --offline`, and `cargo build --offline`.

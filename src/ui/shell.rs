@@ -1,5 +1,6 @@
 use crate::model::{
-    Entry, EntryId, EntryKind, MultiHostLayout, ThemePreference, generate_entry_id,
+    Entry, EntryCategory, EntryId, EntryKind, Folder, FolderId, MultiHostLayout, ThemePreference,
+    generate_entry_id, generate_folder_id, next_duplicate_name,
 };
 use crate::session::{PaneId, SessionManager};
 use crate::storage::{AppConfig, ConfigStore};
@@ -12,12 +13,15 @@ use crate::ui::multi_host::{
 };
 use crate::ui::sidebar::{SidebarCallbacks, SidebarProps, render_sidebar};
 use crate::ui::stopped_card::render_stopped_card;
-use crate::ui::terminal_view::encode_key_event;
-use crate::ui::text_input::{TextInput, TextInputEvent};
+use crate::ui::terminal_view::{
+    TerminalCellPos, TerminalSelection, TerminalSelectionStart, encode_key_event,
+    terminal_cell_for_point, terminal_word_range,
+};
+use crate::ui::text_input::{TextInput, TextInputEvent, next_tab_index};
 use gpui::{
     AnyElement, Context, Entity, FocusHandle, Focusable, FontWeight, KeyDownEvent, MouseButton,
-    MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollHandle, Subscription, Task, Window, div,
-    point, prelude::*, px,
+    MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollHandle, SharedString, Subscription, Task,
+    Window, div, point, prelude::*, px,
 };
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -27,9 +31,28 @@ const NARROW_BREAKPOINT_PX: f32 = 760.0;
 const DEFAULT_COLS: u16 = 100;
 const DEFAULT_ROWS: u16 = 32;
 
+enum ContextMenuTarget {
+    Entry(EntryId),
+    Folder(FolderId),
+}
+
 struct ContextMenuState {
-    entry_id: EntryId,
+    target: ContextMenuTarget,
     position: Point<Pixels>,
+}
+
+enum FolderModalMode {
+    Create(EntryCategory),
+    Rename(FolderId),
+}
+
+struct FolderModalState {
+    mode: FolderModalMode,
+    input: Entity<TextInput>,
+    cancel_focus: FocusHandle,
+    submit_focus: FocusHandle,
+    error: Option<String>,
+    _sub: Subscription,
 }
 
 #[derive(Debug, Clone)]
@@ -51,6 +74,15 @@ enum AppScrollbarDrag {
     },
 }
 
+#[derive(Debug, Clone, Copy)]
+struct TerminalSelectionDrag {
+    pane_id: PaneId,
+    grid_origin: Point<Pixels>,
+    cell_w: f32,
+    total_rows: usize,
+    max_cols: usize,
+}
+
 /// Top-level Shellbay GPUI application shell.
 pub struct ShellbayApp {
     focus_handle: FocusHandle,
@@ -68,7 +100,10 @@ pub struct ShellbayApp {
     active_broadcast: HashMap<EntryId, bool>,
     sidebar_scroll: ScrollHandle,
     scrollbar_drag: Option<AppScrollbarDrag>,
+    terminal_selections: HashMap<PaneId, TerminalSelection>,
+    selection_drag: Option<TerminalSelectionDrag>,
     modal: Option<(Entity<EntryModal>, Subscription)>,
+    folder_modal: Option<FolderModalState>,
     confirming_quit: bool,
     context_menu: Option<ContextMenuState>,
     drawer_open: bool,
@@ -116,7 +151,10 @@ impl ShellbayApp {
             active_broadcast: HashMap::new(),
             sidebar_scroll: ScrollHandle::new(),
             scrollbar_drag: None,
+            terminal_selections: HashMap::new(),
+            selection_drag: None,
             modal: None,
+            folder_modal: None,
             confirming_quit: false,
             context_menu: None,
             drawer_open: false,
@@ -189,10 +227,167 @@ impl ShellbayApp {
 
     fn open_new_modal(&mut self, cx: &mut Context<Self>) {
         self.context_menu = None;
-        let modal = cx.new(EntryModal::new_entry);
+        let folders = self.config.folders.clone();
+        let modal = cx.new(|cx| EntryModal::new_entry(folders, cx));
         let sub = cx.subscribe(&modal, Self::on_modal_event);
         self.modal = Some((modal, sub));
         cx.notify();
+    }
+
+    fn open_new_entry_in(
+        &mut self,
+        category: EntryCategory,
+        folder_id: Option<FolderId>,
+        cx: &mut Context<Self>,
+    ) {
+        self.context_menu = None;
+        self.drawer_open = false;
+        let folders = self.config.folders.clone();
+        let modal = cx.new(|cx| EntryModal::new_entry_in(category, folder_id, folders, cx));
+        let sub = cx.subscribe(&modal, Self::on_modal_event);
+        self.modal = Some((modal, sub));
+        cx.notify();
+    }
+
+    fn open_create_folder_modal(
+        &mut self,
+        category: EntryCategory,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.context_menu = None;
+        let input = cx.new(|cx| TextInput::new("Folder name", cx));
+        let handle = input.read(cx).focus_handle(cx);
+        window.focus(&handle);
+        let sub = cx.subscribe(&input, |this, _, event, cx| match event {
+            TextInputEvent::Changed(_) => {
+                if let Some(fm) = this.folder_modal.as_mut() {
+                    fm.error = None;
+                }
+            }
+            TextInputEvent::Submitted => {
+                this.submit_folder_modal(cx);
+            }
+            TextInputEvent::Pasted(_) => {}
+        });
+        self.folder_modal = Some(FolderModalState {
+            mode: FolderModalMode::Create(category),
+            input,
+            cancel_focus: cx.focus_handle(),
+            submit_focus: cx.focus_handle(),
+            error: None,
+            _sub: sub,
+        });
+        cx.notify();
+    }
+
+    fn open_rename_folder_modal(
+        &mut self,
+        folder_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.context_menu = None;
+        let Some(folder) = self.config.folders.iter().find(|f| f.id == folder_id) else {
+            return;
+        };
+        let initial_name = folder.name.clone();
+        let fid = folder.id.clone();
+        let input = cx.new(|cx| TextInput::new("Folder name", cx).with_value(initial_name));
+        let handle = input.read(cx).focus_handle(cx);
+        window.focus(&handle);
+        let sub = cx.subscribe(&input, |this, _, event, cx| match event {
+            TextInputEvent::Changed(_) => {
+                if let Some(fm) = this.folder_modal.as_mut() {
+                    fm.error = None;
+                }
+            }
+            TextInputEvent::Submitted => {
+                this.submit_folder_modal(cx);
+            }
+            TextInputEvent::Pasted(_) => {}
+        });
+        self.folder_modal = Some(FolderModalState {
+            mode: FolderModalMode::Rename(fid),
+            input,
+            cancel_focus: cx.focus_handle(),
+            submit_focus: cx.focus_handle(),
+            error: None,
+            _sub: sub,
+        });
+        cx.notify();
+    }
+
+    fn submit_folder_modal(&mut self, cx: &mut Context<Self>) {
+        let Some(fm) = self.folder_modal.as_mut() else {
+            return;
+        };
+        let name = fm.input.read(cx).value().trim().to_string();
+        if name.is_empty() {
+            fm.error = Some("Folder name cannot be empty.".into());
+            cx.notify();
+            return;
+        }
+        let Some(fm) = self.folder_modal.take() else {
+            return;
+        };
+        match fm.mode {
+            FolderModalMode::Create(category) => {
+                self.config.folders.push(Folder {
+                    id: generate_folder_id(),
+                    name,
+                    category,
+                    collapsed: false,
+                });
+            }
+            FolderModalMode::Rename(folder_id) => {
+                if let Some(folder) = self.config.folders.iter_mut().find(|f| f.id == folder_id) {
+                    folder.name = name;
+                }
+            }
+        }
+        self.persist();
+        cx.notify();
+    }
+
+    fn toggle_folder_collapsed(&mut self, folder_id: &str, cx: &mut Context<Self>) {
+        self.context_menu = None;
+        if let Some(folder) = self.config.folders.iter_mut().find(|f| f.id == folder_id) {
+            folder.collapsed = !folder.collapsed;
+            self.persist();
+            cx.notify();
+        }
+    }
+
+    fn delete_folder(&mut self, folder_id: &str, cx: &mut Context<Self>) {
+        self.context_menu = None;
+        self.config.folders.retain(|f| f.id != folder_id);
+        for entry in &mut self.config.entries {
+            if entry.folder_id.as_deref() == Some(folder_id) {
+                entry.folder_id = None;
+            }
+        }
+        self.persist();
+        cx.notify();
+    }
+
+    fn move_entry_to_folder(
+        &mut self,
+        entry_id: &str,
+        folder_id: Option<FolderId>,
+        cx: &mut Context<Self>,
+    ) {
+        self.context_menu = None;
+        if let Some(fid) = folder_id.as_deref()
+            && let Some(folder) = self.config.folders.iter_mut().find(|f| f.id == fid)
+        {
+            folder.collapsed = false;
+        }
+        if let Some(entry) = self.config.entries.iter_mut().find(|e| e.id == entry_id) {
+            entry.folder_id = folder_id;
+            self.persist();
+            cx.notify();
+        }
     }
 
     fn open_edit_modal(&mut self, entry_id: &str, cx: &mut Context<Self>) {
@@ -206,7 +401,8 @@ impl ShellbayApp {
         else {
             return;
         };
-        let modal = cx.new(|cx| EntryModal::edit_entry(&entry, cx));
+        let folders = self.config.folders.clone();
+        let modal = cx.new(|cx| EntryModal::edit_entry(&entry, folders, cx));
         let sub = cx.subscribe(&modal, Self::on_modal_event);
         self.modal = Some((modal, sub));
         cx.notify();
@@ -220,13 +416,28 @@ impl ShellbayApp {
     ) {
         match event {
             EntryModalEvent::Saved(saved) => {
-                if let Some(existing) = self.config.entries.iter_mut().find(|e| e.id == saved.id) {
-                    *existing = saved.clone();
-                } else {
-                    self.config.entries.push(saved.clone());
+                let entry = saved.as_ref().clone();
+                if let Some(fid) = entry.folder_id.as_deref()
+                    && let Some(folder) = self.config.folders.iter_mut().find(|f| f.id == fid)
+                {
+                    folder.collapsed = false;
                 }
-                self.selected_id = Some(saved.id.clone());
+                if let Some(existing) = self.config.entries.iter_mut().find(|e| e.id == entry.id) {
+                    *existing = entry.clone();
+                } else {
+                    self.config.entries.push(entry.clone());
+                }
+                self.selected_id = Some(entry.id);
                 self.modal = None;
+                self.persist();
+                cx.notify();
+            }
+            EntryModalEvent::Duplicated(id) => {
+                self.modal = None;
+                self.duplicate_entry(id, cx);
+            }
+            EntryModalEvent::FolderCreated(folder) => {
+                self.config.folders.push(folder.clone());
                 self.persist();
                 cx.notify();
             }
@@ -244,28 +455,35 @@ impl ShellbayApp {
 
     fn duplicate_entry(&mut self, entry_id: &str, cx: &mut Context<Self>) {
         self.context_menu = None;
-        let Some(orig) = self
+        let Some(orig_idx) = self.config.entries.iter().position(|e| e.id == entry_id) else {
+            return;
+        };
+        let orig = self.config.entries[orig_idx].clone();
+        let category = orig.category();
+        let existing_names: Vec<&str> = self
             .config
             .entries
             .iter()
-            .find(|e| e.id == entry_id)
-            .cloned()
-        else {
-            return;
-        };
-        let prefix = if orig.is_command() {
-            "cmd"
-        } else if orig.is_aws_session() {
-            "aws"
-        } else {
-            "ssh"
+            .filter(|e| e.category() == category)
+            .map(|e| e.name.as_str())
+            .collect();
+        let new_name = next_duplicate_name(&orig.name, existing_names);
+        let prefix = match category {
+            EntryCategory::Command => "cmd",
+            EntryCategory::Ssh => "ssh",
+            EntryCategory::AwsSession => "aws",
         };
         let mut copy = orig;
         copy.id = generate_entry_id(prefix);
-        copy.name = format!("{} copy", copy.name);
+        copy.name = new_name;
         copy.last_run_epoch_secs = None;
         let new_id = copy.id.clone();
-        self.config.entries.push(copy);
+        if let Some(fid) = copy.folder_id.as_deref()
+            && let Some(folder) = self.config.folders.iter_mut().find(|f| f.id == fid)
+        {
+            folder.collapsed = false;
+        }
+        self.config.entries.insert(orig_idx + 1, copy);
         self.selected_id = Some(new_id);
         self.persist();
         cx.notify();
@@ -378,6 +596,10 @@ impl ShellbayApp {
     fn close_pane(&mut self, entry_id: &str, pane_id: PaneId, cx: &mut Context<Self>) {
         self.sessions.close_pane(entry_id, pane_id);
         self.last_pane_sizes.remove(&pane_id);
+        self.terminal_selections.remove(&pane_id);
+        if self.selection_drag.is_some_and(|d| d.pane_id == pane_id) {
+            self.selection_drag = None;
+        }
 
         if self.maximized_pane_ids.get(entry_id).copied() == Some(pane_id) {
             self.maximized_pane_ids.remove(entry_id);
@@ -527,6 +749,8 @@ impl ShellbayApp {
         self.focused_pane_ids.clear();
         self.maximized_pane_ids.clear();
         self.last_pane_sizes.clear();
+        self.terminal_selections.clear();
+        self.selection_drag = None;
         self.ensure_uptime_ticker(cx);
         cx.notify();
     }
@@ -636,7 +860,7 @@ impl ShellbayApp {
     }
 
     fn cycle_pane_focus(&mut self, delta: isize, cx: &mut Context<Self>) {
-        if self.modal.is_some() {
+        if self.modal.is_some() || self.folder_modal.is_some() {
             return;
         }
         let Some(eid) = self.selected_id.clone() else {
@@ -672,6 +896,49 @@ impl ShellbayApp {
             return;
         }
 
+        if let Some(fm) = &self.folder_modal {
+            if ks.key == "escape" {
+                self.folder_modal = None;
+                cx.notify();
+                return;
+            }
+            if ks.key == "tab" && !ks.modifiers.control && !ks.modifiers.platform {
+                let current = if fm.input.read(cx).focus_handle(cx).is_focused(window) {
+                    Some(0)
+                } else if fm.cancel_focus.is_focused(window) {
+                    Some(1)
+                } else if fm.submit_focus.is_focused(window) {
+                    Some(2)
+                } else {
+                    None
+                };
+                if let Some(next_idx) = next_tab_index(current, 3, ks.modifiers.shift) {
+                    match next_idx {
+                        0 => fm.input.update(cx, |i, cx| i.focus_and_reveal(window, cx)),
+                        1 => window.focus(&fm.cancel_focus),
+                        _ => window.focus(&fm.submit_focus),
+                    }
+                    cx.notify();
+                }
+                return;
+            }
+            if (ks.key == "space" || ks.key == "enter")
+                && !ks.modifiers.control
+                && !ks.modifiers.platform
+            {
+                if fm.cancel_focus.is_focused(window) {
+                    self.folder_modal = None;
+                    cx.notify();
+                    return;
+                }
+                if fm.submit_focus.is_focused(window) {
+                    self.submit_folder_modal(cx);
+                    return;
+                }
+            }
+            return;
+        }
+
         if ks.key == "escape" {
             if self.modal.is_some() {
                 self.modal = None;
@@ -685,6 +952,14 @@ impl ShellbayApp {
             }
             if self.drawer_open {
                 self.drawer_open = false;
+                cx.notify();
+                return;
+            }
+            if let Some(eid) = self.selected_id.clone()
+                && let Some(pid) = self.active_pane_id(&eid)
+                && self.terminal_selections.remove(&pid).is_some()
+            {
+                self.selection_drag = None;
                 cx.notify();
                 return;
             }
@@ -722,6 +997,15 @@ impl ShellbayApp {
                     self.open_new_modal(cx);
                     return;
                 }
+                "d" => {
+                    if self.modal.is_none()
+                        && self.folder_modal.is_none()
+                        && let Some(id) = self.selected_id.clone()
+                    {
+                        self.duplicate_entry(&id, cx);
+                    }
+                    return;
+                }
                 "f" => {
                     let handle = self.filter_input.read(cx).focus_handle(cx);
                     window.focus(&handle);
@@ -741,6 +1025,7 @@ impl ShellbayApp {
                 }
                 "enter" => {
                     if self.modal.is_none()
+                        && self.folder_modal.is_none()
                         && let Some(id) = self.selected_id.clone()
                     {
                         self.toggle_run(&id, cx);
@@ -749,6 +1034,7 @@ impl ShellbayApp {
                 }
                 "w" => {
                     if self.modal.is_none()
+                        && self.folder_modal.is_none()
                         && let Some(eid) = self.selected_id.clone()
                         && let Some(pid) = self.active_pane_id(&eid)
                     {
@@ -773,6 +1059,7 @@ impl ShellbayApp {
 
         // Forward keyboard input to the focused pane (or fan out to all included hosts when Broadcast is on).
         if self.modal.is_none()
+            && self.folder_modal.is_none()
             && let Some(entry_id) = self.selected_id.clone()
             && let Some(pane_id) = self.active_pane_id(&entry_id)
             && let Some(session) = self.sessions.get(&entry_id)
@@ -783,13 +1070,109 @@ impl ShellbayApp {
                 .get(&entry_id)
                 .copied()
                 .unwrap_or(false);
-            let visible_text = pane.snapshot.lines.join("\n");
+            let copy_text = self
+                .terminal_selections
+                .get(&pane_id)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.extract_text(&pane.snapshot.lines))
+                .unwrap_or_else(|| pane.snapshot.lines.join("\n"));
             if let Some(bytes) =
-                encode_key_event(event, &visible_text, pane.snapshot.bracketed_paste, cx)
+                encode_key_event(event, &copy_text, pane.snapshot.bracketed_paste, cx)
             {
+                if self.terminal_selections.remove(&pane_id).is_some() {
+                    cx.notify();
+                }
                 session.dispatch_input(pane_id, &bytes, broadcast);
             }
         }
+    }
+
+    fn start_terminal_selection(
+        &mut self,
+        entry_id: &str,
+        pane_id: PaneId,
+        start: TerminalSelectionStart,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.focused_pane_ids.insert(entry_id.to_string(), pane_id);
+        window.focus(&self.focus_handle);
+
+        let cell = terminal_cell_for_point(
+            start.position,
+            start.grid_origin,
+            start.cell_w,
+            start.total_rows,
+            start.max_cols,
+        );
+
+        let line = self
+            .sessions
+            .get(entry_id)
+            .and_then(|s| s.pane_by_id(pane_id))
+            .and_then(|p| p.snapshot.lines.get(cell.row))
+            .cloned()
+            .unwrap_or_default();
+
+        match start.click_count {
+            0 | 1 => {
+                if start.shift
+                    && let Some(existing) = self.terminal_selections.get_mut(&pane_id)
+                {
+                    existing.head = cell;
+                } else {
+                    self.terminal_selections.insert(
+                        pane_id,
+                        TerminalSelection {
+                            anchor: cell,
+                            head: cell,
+                        },
+                    );
+                }
+                self.selection_drag = Some(TerminalSelectionDrag {
+                    pane_id,
+                    grid_origin: start.grid_origin,
+                    cell_w: start.cell_w,
+                    total_rows: start.total_rows,
+                    max_cols: start.max_cols,
+                });
+            }
+            2 => {
+                let word = terminal_word_range(&line, cell.col);
+                self.terminal_selections.insert(
+                    pane_id,
+                    TerminalSelection {
+                        anchor: TerminalCellPos {
+                            row: cell.row,
+                            col: word.start,
+                        },
+                        head: TerminalCellPos {
+                            row: cell.row,
+                            col: word.end,
+                        },
+                    },
+                );
+                self.selection_drag = None;
+            }
+            _ => {
+                let end_col = line.chars().count();
+                self.terminal_selections.insert(
+                    pane_id,
+                    TerminalSelection {
+                        anchor: TerminalCellPos {
+                            row: cell.row,
+                            col: 0,
+                        },
+                        head: TerminalCellPos {
+                            row: cell.row,
+                            col: end_col,
+                        },
+                    },
+                );
+                self.selection_drag = None;
+            }
+        }
+        cx.notify();
     }
 
     fn on_mouse_move(
@@ -798,6 +1181,28 @@ impl ShellbayApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(drag) = self.selection_drag {
+            if !event.dragging() {
+                self.selection_drag = None;
+                cx.notify();
+                return;
+            }
+            let cell = terminal_cell_for_point(
+                event.position,
+                drag.grid_origin,
+                drag.cell_w,
+                drag.total_rows,
+                drag.max_cols,
+            );
+            if let Some(sel) = self.terminal_selections.get_mut(&drag.pane_id)
+                && sel.head != cell
+            {
+                sel.head = cell;
+                cx.notify();
+            }
+            return;
+        }
+
         let Some(drag) = self.scrollbar_drag.as_mut() else {
             return;
         };
@@ -835,8 +1240,10 @@ impl ShellbayApp {
                 let delta = (target - *last_sent_offset) as isize;
                 if delta != 0 {
                     *last_sent_offset = target;
+                    let pid = *pane_id;
+                    self.terminal_selections.remove(&pid);
                     if let Some(session) = self.sessions.get(entry_id)
-                        && let Some(pane) = session.pane_by_id(*pane_id)
+                        && let Some(pane) = session.pane_by_id(pid)
                     {
                         pane.scroll_delta(delta);
                     }
@@ -846,22 +1253,248 @@ impl ShellbayApp {
     }
 
     fn on_mouse_up(&mut self, _event: &MouseUpEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        let mut changed = false;
         if self.scrollbar_drag.take().is_some() {
+            changed = true;
+        }
+        if let Some(drag) = self.selection_drag.take() {
+            if self
+                .terminal_selections
+                .get(&drag.pane_id)
+                .is_some_and(TerminalSelection::is_empty)
+            {
+                self.terminal_selections.remove(&drag.pane_id);
+            }
+            changed = true;
+        }
+        if changed {
             cx.notify();
         }
     }
 
-    fn render_context_menu(&self, theme: Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn render_context_menu(
+        &self,
+        theme: Theme,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let menu = self.context_menu.as_ref()?;
-        let entry = self.config.entries.iter().find(|e| e.id == menu.entry_id)?;
-        let entry_id = entry.id.clone();
-        let is_active = self.sessions.status_for(&entry_id) != EntryRuntimeStatus::Stopped;
+        let viewport = window.viewport_size();
 
-        let id_toggle = entry_id.clone();
-        let id_restart = entry_id.clone();
-        let id_edit = entry_id.clone();
-        let id_dup = entry_id.clone();
-        let id_del = entry_id;
+        let card = match &menu.target {
+            ContextMenuTarget::Entry(target_id) => {
+                let entry = self.config.entries.iter().find(|e| e.id == *target_id)?;
+                let entry_id = entry.id.clone();
+                let entry_category = entry.category();
+                let current_folder_id = entry.folder_id.clone();
+                let is_active = self.sessions.status_for(&entry_id) != EntryRuntimeStatus::Stopped;
+
+                let cat_folders: Vec<(FolderId, String)> = self
+                    .config
+                    .folders
+                    .iter()
+                    .filter(|f| f.category == entry_category)
+                    .map(|f| (f.id.clone(), f.name.clone()))
+                    .collect();
+
+                let has_move_section = !cat_folders.is_empty() || current_folder_id.is_some();
+                let est_height = 186.0
+                    + if has_move_section {
+                        58.0 + (cat_folders.len() as f32) * 28.0
+                    } else {
+                        0.0
+                    };
+                let pos = clamp_context_menu_pos(menu.position, 196.0, est_height, viewport);
+
+                let id_toggle = entry_id.clone();
+                let id_restart = entry_id.clone();
+                let id_edit = entry_id.clone();
+                let id_dup = entry_id.clone();
+                let id_del = entry_id.clone();
+
+                let mut card = div()
+                    .absolute()
+                    .left(pos.x)
+                    .top(pos.y)
+                    .w(px(196.0))
+                    .py(px(5.0))
+                    .rounded(px(8.0))
+                    .bg(theme.bg_modal)
+                    .border_1()
+                    .border_color(theme.border_strong)
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(ctx_item(
+                        "ctx-start-stop",
+                        if is_active { "■  Stop" } else { "▶  Start" },
+                        theme.text_primary,
+                        theme,
+                        cx.listener(move |this, _, _, cx| {
+                            this.toggle_run(&id_toggle, cx);
+                        }),
+                    ))
+                    .child(ctx_item(
+                        "ctx-restart",
+                        "↻  Restart",
+                        theme.text_primary,
+                        theme,
+                        cx.listener(move |this, _, _, cx| {
+                            this.restart_entry(&id_restart, cx);
+                        }),
+                    ))
+                    .child(div().my(px(4.0)).h(px(1.0)).bg(theme.border_subtle))
+                    .child(ctx_item(
+                        "ctx-edit",
+                        "✎  Edit...",
+                        theme.text_primary,
+                        theme,
+                        cx.listener(move |this, _, _, cx| {
+                            this.open_edit_modal(&id_edit, cx);
+                        }),
+                    ))
+                    .child(ctx_item(
+                        "ctx-duplicate",
+                        "⧉  Duplicate",
+                        theme.text_primary,
+                        theme,
+                        cx.listener(move |this, _, _, cx| {
+                            this.duplicate_entry(&id_dup, cx);
+                        }),
+                    ));
+
+                if !cat_folders.is_empty() || current_folder_id.is_some() {
+                    let id_root = entry_id.clone();
+                    let at_root = current_folder_id.is_none();
+                    card = card
+                        .child(div().my(px(4.0)).h(px(1.0)).bg(theme.border_subtle))
+                        .child(
+                            div()
+                                .px(px(12.0))
+                                .pt(px(3.0))
+                                .pb(px(2.0))
+                                .text_xs()
+                                .text_color(theme.text_muted)
+                                .child("Move to folder"),
+                        )
+                        .child(ctx_item(
+                            "ctx-move-root",
+                            if at_root {
+                                "✓  Top level (no folder)"
+                            } else {
+                                "Top level (no folder)"
+                            },
+                            if at_root {
+                                theme.accent_green
+                            } else {
+                                theme.text_primary
+                            },
+                            theme,
+                            cx.listener(move |this, _, _, cx| {
+                                this.move_entry_to_folder(&id_root, None, cx);
+                            }),
+                        ));
+
+                    for (fid, fname) in cat_folders {
+                        let in_this = current_folder_id.as_deref() == Some(fid.as_str());
+                        let id_move = entry_id.clone();
+                        let fid_move = fid.clone();
+                        let label = if in_this {
+                            format!("✓  ◫ {fname}")
+                        } else {
+                            format!("◫ {fname}")
+                        };
+                        card = card.child(ctx_item(
+                            format!("ctx-move-folder-{fid}"),
+                            label,
+                            if in_this {
+                                theme.accent_green
+                            } else {
+                                theme.text_primary
+                            },
+                            theme,
+                            cx.listener(move |this, _, _, cx| {
+                                this.move_entry_to_folder(&id_move, Some(fid_move.clone()), cx);
+                            }),
+                        ));
+                    }
+                }
+
+                card.child(div().my(px(4.0)).h(px(1.0)).bg(theme.border_subtle))
+                    .child(ctx_item(
+                        "ctx-delete",
+                        "Delete...",
+                        theme.danger_red,
+                        theme,
+                        cx.listener(move |this, _, _, cx| {
+                            this.open_edit_modal(&id_del, cx);
+                        }),
+                    ))
+            }
+            ContextMenuTarget::Folder(target_id) => {
+                let folder = self.config.folders.iter().find(|f| f.id == *target_id)?;
+                let fid = folder.id.clone();
+                let category = folder.category;
+                let is_collapsed = folder.collapsed;
+
+                let fid_new = fid.clone();
+                let fid_rename = fid.clone();
+                let fid_toggle = fid.clone();
+                let fid_del = fid;
+                let pos = clamp_context_menu_pos(menu.position, 184.0, 140.0, viewport);
+
+                div()
+                    .absolute()
+                    .left(pos.x)
+                    .top(pos.y)
+                    .w(px(184.0))
+                    .py(px(5.0))
+                    .rounded(px(8.0))
+                    .bg(theme.bg_modal)
+                    .border_1()
+                    .border_color(theme.border_strong)
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(ctx_item(
+                        "ctx-folder-new-entry",
+                        "+  New entry here",
+                        theme.text_primary,
+                        theme,
+                        cx.listener(move |this, _, _, cx| {
+                            this.open_new_entry_in(category, Some(fid_new.clone()), cx);
+                        }),
+                    ))
+                    .child(ctx_item(
+                        "ctx-folder-rename",
+                        "✎  Rename...",
+                        theme.text_primary,
+                        theme,
+                        cx.listener(move |this, _, window, cx| {
+                            this.open_rename_folder_modal(&fid_rename, window, cx);
+                        }),
+                    ))
+                    .child(ctx_item(
+                        "ctx-folder-toggle",
+                        if is_collapsed {
+                            "▾  Expand"
+                        } else {
+                            "▸  Collapse"
+                        },
+                        theme.text_primary,
+                        theme,
+                        cx.listener(move |this, _, _, cx| {
+                            this.toggle_folder_collapsed(&fid_toggle, cx);
+                        }),
+                    ))
+                    .child(div().my(px(4.0)).h(px(1.0)).bg(theme.border_subtle))
+                    .child(ctx_item(
+                        "ctx-folder-delete",
+                        "Delete folder",
+                        theme.danger_red,
+                        theme,
+                        cx.listener(move |this, _, _, cx| {
+                            this.delete_folder(&fid_del, cx);
+                        }),
+                    ))
+            }
+        };
 
         Some(
             div()
@@ -882,65 +1515,177 @@ impl ShellbayApp {
                         cx.notify();
                     }),
                 )
+                .child(card)
+                .into_any_element(),
+        )
+    }
+
+    fn render_folder_modal(
+        &self,
+        theme: Theme,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let fm = self.folder_modal.as_ref()?;
+        let (title, subtitle, submit_label) = match &fm.mode {
+            FolderModalMode::Create(category) => {
+                let cat_label = match category {
+                    EntryCategory::Command => "Commands",
+                    EntryCategory::Ssh => "SSH Connections",
+                    EntryCategory::AwsSession => "AWS Sessions",
+                };
+                (
+                    "New folder",
+                    Some(format!("Creates a folder under {cat_label}.")),
+                    "Create folder",
+                )
+            }
+            FolderModalMode::Rename(_) => ("Rename folder", None, "Save"),
+        };
+
+        let input_el = fm.input.update(cx, |input, cx| {
+            input
+                .render_with_theme(theme, window, cx)
+                .into_any_element()
+        });
+        let error = fm.error.clone();
+
+        Some(
+            div()
+                .id("folder-modal-backdrop")
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(theme.bg_modal_backdrop)
+                .p(px(20.0))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.folder_modal = None;
+                        cx.notify();
+                    }),
+                )
                 .child(
                     div()
-                        .absolute()
-                        .left(menu.position.x)
-                        .top(menu.position.y)
-                        .w(px(176.0))
-                        .py(px(5.0))
-                        .rounded(px(8.0))
+                        .id("folder-modal-card")
+                        .flex()
+                        .flex_col()
+                        .w(px(380.0))
+                        .rounded(px(12.0))
                         .bg(theme.bg_modal)
                         .border_1()
                         .border_color(theme.border_strong)
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .child(ctx_item(
-                            "ctx-start-stop",
-                            if is_active { "■  Stop" } else { "▶  Start" },
-                            theme.text_primary,
-                            theme,
-                            cx.listener(move |this, _, _, cx| {
-                                this.toggle_run(&id_toggle, cx);
-                            }),
-                        ))
-                        .child(ctx_item(
-                            "ctx-restart",
-                            "↻  Restart",
-                            theme.text_primary,
-                            theme,
-                            cx.listener(move |this, _, _, cx| {
-                                this.restart_entry(&id_restart, cx);
-                            }),
-                        ))
-                        .child(div().my(px(4.0)).h(px(1.0)).bg(theme.border_subtle))
-                        .child(ctx_item(
-                            "ctx-edit",
-                            "✎  Edit...",
-                            theme.text_primary,
-                            theme,
-                            cx.listener(move |this, _, _, cx| {
-                                this.open_edit_modal(&id_edit, cx);
-                            }),
-                        ))
-                        .child(ctx_item(
-                            "ctx-duplicate",
-                            "⧉  Duplicate",
-                            theme.text_primary,
-                            theme,
-                            cx.listener(move |this, _, _, cx| {
-                                this.duplicate_entry(&id_dup, cx);
-                            }),
-                        ))
-                        .child(div().my(px(4.0)).h(px(1.0)).bg(theme.border_subtle))
-                        .child(ctx_item(
-                            "ctx-delete",
-                            "Delete...",
-                            theme.danger_red,
-                            theme,
-                            cx.listener(move |this, _, _, cx| {
-                                this.open_edit_modal(&id_del, cx);
-                            }),
-                        )),
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(10.0))
+                                .px(px(20.0))
+                                .py(px(18.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(4.0))
+                                        .child(
+                                            div()
+                                                .text_base()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme.text_primary)
+                                                .child(title),
+                                        )
+                                        .when_some(subtitle, |el, sub| {
+                                            el.child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(theme.text_secondary)
+                                                    .child(sub),
+                                            )
+                                        }),
+                                )
+                                .child(input_el)
+                                .when_some(error, |el, msg| {
+                                    el.child(
+                                        div().text_xs().text_color(theme.danger_red).child(msg),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_end()
+                                .gap(px(8.0))
+                                .px(px(20.0))
+                                .py(px(14.0))
+                                .border_t_1()
+                                .border_color(theme.border_subtle)
+                                .child(
+                                    div()
+                                        .id("folder-modal-cancel-btn")
+                                        .track_focus(&fm.cancel_focus)
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .h(px(30.0))
+                                        .px(px(14.0))
+                                        .rounded(px(6.0))
+                                        .bg(theme.bg_surface)
+                                        .border_1()
+                                        .border_color(if fm.cancel_focus.is_focused(window) {
+                                            theme.accent_green_border
+                                        } else {
+                                            theme.border_subtle
+                                        })
+                                        .text_xs()
+                                        .text_color(theme.text_primary)
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(theme.bg_surface_hover))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.folder_modal = None;
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child("Cancel"),
+                                )
+                                .child(
+                                    div()
+                                        .id("folder-modal-submit-btn")
+                                        .track_focus(&fm.submit_focus)
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .h(px(30.0))
+                                        .px(px(14.0))
+                                        .rounded(px(6.0))
+                                        .bg(theme.accent_green)
+                                        .border_1()
+                                        .border_color(if fm.submit_focus.is_focused(window) {
+                                            theme.text_primary
+                                        } else {
+                                            theme.accent_green
+                                        })
+                                        .text_color(theme.text_on_accent)
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .cursor_pointer()
+                                        .hover(|s| s.opacity(0.9))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.submit_folder_modal(cx);
+                                            }),
+                                        )
+                                        .child(submit_label),
+                                ),
+                        ),
                 )
                 .into_any_element(),
         )
@@ -1082,6 +1827,7 @@ impl ShellbayApp {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_active_terminal_area(
         &self,
         entry_id: &str,
@@ -1089,6 +1835,7 @@ impl ShellbayApp {
         broadcast_enabled: bool,
         narrow: bool,
         theme: Theme,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let Some(session) = self.sessions.get(entry_id) else {
@@ -1100,6 +1847,7 @@ impl ShellbayApp {
         let eid2 = entry_id.to_string();
         let eid3 = entry_id.to_string();
         let eid3b = entry_id.to_string();
+        let eid3c = entry_id.to_string();
         let eid4 = entry_id.to_string();
         let eid5 = entry_id.to_string();
         let eid6 = entry_id.to_string();
@@ -1109,6 +1857,7 @@ impl ShellbayApp {
         let e2 = app_entity.clone();
         let e3 = app_entity.clone();
         let e3b = app_entity.clone();
+        let e3c = app_entity.clone();
         let e4 = app_entity.clone();
         let e5 = app_entity.clone();
         let e6 = app_entity.clone();
@@ -1132,9 +1881,11 @@ impl ShellbayApp {
                 focused_pane_id: self.focused_pane_ids.get(entry_id).copied(),
                 maximized_pane_id: self.maximized_pane_ids.get(entry_id).copied(),
                 dragging_scrollbar_pane_id,
+                selections: &self.terminal_selections,
                 narrow,
             },
             theme,
+            window,
             MultiHostCallbacks {
                 on_focus_pane: Rc::new(move |pid, window, cx| {
                     e1.update(cx, |this, cx| {
@@ -1152,7 +1903,10 @@ impl ShellbayApp {
                     });
                 }),
                 on_scroll_pane: Rc::new(move |pid, delta, _, cx| {
-                    e3.update(cx, |this, _| {
+                    e3.update(cx, |this, cx| {
+                        if this.terminal_selections.remove(&pid).is_some() {
+                            cx.notify();
+                        }
                         if let Some(s) = this.sessions.get(&eid3)
                             && let Some(p) = s.pane_by_id(pid)
                         {
@@ -1176,6 +1930,11 @@ impl ShellbayApp {
                         });
                     },
                 ),
+                on_selection_start: Rc::new(move |pid, start, window, cx| {
+                    e3c.update(cx, |this, cx| {
+                        this.start_terminal_selection(&eid3c, pid, start, window, cx);
+                    });
+                }),
                 on_close_pane: Rc::new(move |pid, _, cx| {
                     e4.update(cx, |this, cx| {
                         this.close_pane(&eid4, pid, cx);
@@ -1213,24 +1972,41 @@ impl ShellbayApp {
 }
 
 fn ctx_item(
-    id: &'static str,
-    label: &'static str,
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
     color: gpui::Rgba,
     theme: Theme,
     on_click: impl Fn(&gpui::MouseDownEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> AnyElement {
     div()
-        .id(id)
+        .id(id.into())
         .w_full()
         .px(px(12.0))
         .py(px(6.0))
         .text_xs()
         .text_color(color)
+        .overflow_hidden()
+        .whitespace_nowrap()
         .cursor_pointer()
         .hover(|s| s.bg(theme.bg_surface_hover))
         .on_mouse_down(MouseButton::Left, on_click)
-        .child(label)
+        .child(label.into())
         .into_any_element()
+}
+
+fn clamp_context_menu_pos(
+    pos: Point<Pixels>,
+    menu_w: f32,
+    menu_h: f32,
+    viewport: gpui::Size<Pixels>,
+) -> Point<Pixels> {
+    let margin = 8.0;
+    let max_x = (f32::from(viewport.width) - menu_w - margin).max(margin);
+    let max_y = (f32::from(viewport.height) - menu_h - margin).max(margin);
+    point(
+        px(f32::from(pos.x).clamp(margin, max_x)),
+        px(f32::from(pos.y).clamp(margin, max_y)),
+    )
 }
 
 impl Render for ShellbayApp {
@@ -1251,12 +2027,16 @@ impl Render for ShellbayApp {
             let e2 = app_entity.clone();
             let e3 = app_entity.clone();
             let e4 = app_entity.clone();
+            let e4b = app_entity.clone();
+            let e4c = app_entity.clone();
+            let e4d = app_entity.clone();
             let e5 = app_entity.clone();
             let e6 = app_entity.clone();
             let e7 = app_entity.clone();
 
             let props = SidebarProps {
                 entries: &self.config.entries,
+                folders: &self.config.folders,
                 filter_query: &self.filter_query,
                 selected_id: self.selected_id.as_deref(),
                 hovered_id: self.hovered_id.as_deref(),
@@ -1297,7 +2077,26 @@ impl Render for ShellbayApp {
                         e4.update(cx, |this, cx| {
                             this.selected_id = Some(id.clone());
                             this.context_menu = Some(ContextMenuState {
-                                entry_id: id,
+                                target: ContextMenuTarget::Entry(id),
+                                position: pos,
+                            });
+                            cx.notify();
+                        });
+                    }),
+                    on_new_folder: Rc::new(move |category, window, cx| {
+                        e4b.update(cx, |this, cx| {
+                            this.open_create_folder_modal(category, window, cx);
+                        });
+                    }),
+                    on_toggle_folder: Rc::new(move |folder_id, _, cx| {
+                        e4c.update(cx, |this, cx| {
+                            this.toggle_folder_collapsed(&folder_id, cx);
+                        });
+                    }),
+                    on_folder_context_menu: Rc::new(move |folder_id, pos, _, cx| {
+                        e4d.update(cx, |this, cx| {
+                            this.context_menu = Some(ContextMenuState {
+                                target: ContextMenuTarget::Folder(folder_id),
                                 position: pos,
                             });
                             cx.notify();
@@ -1363,6 +2162,7 @@ impl Render for ShellbayApp {
         let h2 = app_entity.clone();
         let h3 = app_entity.clone();
         let h4 = app_entity.clone();
+        let h4b = app_entity.clone();
         let h5 = app_entity.clone();
         let h6 = app_entity.clone();
         let h7 = app_entity.clone();
@@ -1417,6 +2217,13 @@ impl Render for ShellbayApp {
                         }
                     });
                 }),
+                on_duplicate: Box::new(move |_, cx| {
+                    h4b.update(cx, |this, cx| {
+                        if let Some(id) = this.selected_id.clone() {
+                            this.duplicate_entry(&id, cx);
+                        }
+                    });
+                }),
                 on_edit: Box::new(move |_, cx| {
                     h5.update(cx, |this, cx| {
                         if let Some(id) = this.selected_id.clone() {
@@ -1460,6 +2267,7 @@ impl Render for ShellbayApp {
                     selected_broadcast,
                     narrow,
                     theme,
+                    window,
                     cx,
                 )
             }
@@ -1479,8 +2287,9 @@ impl Render for ShellbayApp {
             .modal
             .as_ref()
             .map(|(modal, _)| modal.update(cx, |m, cx| m.render_with_theme(theme, window, cx)));
+        let folder_modal_el = self.render_folder_modal(theme, window, cx);
         let quit_modal_el = self.render_quit_confirm_modal(running_count, theme, cx);
-        let context_menu_el = self.render_context_menu(theme, cx);
+        let context_menu_el = self.render_context_menu(theme, window, cx);
 
         div()
             .relative()
@@ -1529,6 +2338,7 @@ impl Render for ShellbayApp {
             })
             .children(context_menu_el)
             .children(modal_el)
+            .children(folder_modal_el)
             .children(quit_modal_el)
     }
 }
@@ -1618,5 +2428,17 @@ mod tests {
             "2x2 split pane: {c4}x{r4}"
         );
         assert!(c4 < c1 && c4 >= 50, "2x2 split width: {c4}x{r4}");
+    }
+
+    #[test]
+    fn context_menu_position_clamps_to_viewport_edges() {
+        let viewport = gpui::size(px(500.0), px(400.0));
+        let clamped = clamp_context_menu_pos(point(px(450.0), px(380.0)), 196.0, 260.0, viewport);
+        assert_eq!(clamped.x, px(296.0));
+        assert_eq!(clamped.y, px(132.0));
+
+        let inside = clamp_context_menu_pos(point(px(120.0), px(90.0)), 196.0, 140.0, viewport);
+        assert_eq!(inside.x, px(120.0));
+        assert_eq!(inside.y, px(90.0));
     }
 }
